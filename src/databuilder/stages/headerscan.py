@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import io
 import logging
+import time
 from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 
@@ -9,7 +10,7 @@ import pyarrow as pa
 
 from ..state import RunContext
 from ..utils import ParquetShardWriter, image_id, owns
-from ..wds import ImageRef, LOCATOR_FIELDS
+from ..wds import ImageRef, LOCATOR_FIELDS, is_webdataset, load_marker
 from .common import (
     archived_row,
     dataset_roots,
@@ -80,6 +81,7 @@ def _inspect(item: tuple[dict, dict[str, str]]) -> tuple[int, int, int, str]:
 
 
 def run(ctx: RunContext) -> None:
+    _prepare_downloads(ctx)
     filters = ctx.cfg.filters
     tall, wide = filters.tall_ratio, filters.wide_ratio
     datasets = pipeline_datasets(ctx.cfg)
@@ -154,3 +156,44 @@ def run(ctx: RunContext) -> None:
         flush()
 
     log.info("[rank %d] headerscan done: %s%s", ctx.rank, stats, " (dry-run)" if ctx.dry_run else "")
+
+
+def _prepare_downloads(ctx: RunContext) -> None:
+    """Publish complete canonical datasets before any rank reads their indexes.
+
+    The per-dataset completion markers also work when rank zero already has a
+    headerscan SUCCESS marker and only another rank is resuming the stage.
+    Legacy in-place inputs without a download receipt remain directly readable.
+    """
+    from .download import SOURCE_READY, materialize_downloads
+
+    targets = [
+        ctx.data_dir / ds.name for ds in ctx.cfg.datasets
+        if (ctx.data_dir / ds.name / SOURCE_READY).is_file()
+    ]
+    if not targets:
+        return
+    if ctx.rank == 0:
+        log.info("preparing downloaded datasets with %d whitelist workers", ctx.workers)
+        materialize_downloads(ctx, ready_only=True)
+        return
+    if ctx.dry_run:
+        return
+    deadline = time.monotonic() + ctx.cfg.runtime.barrier_timeout_s
+    announced = False
+    while True:
+        pending = [
+            target for target in targets
+            if not is_webdataset(target) and load_marker(target).get("storage") != "raw_tar"
+        ]
+        if not pending:
+            return
+        if time.monotonic() >= deadline:
+            raise TimeoutError(
+                "headerscan preparation timed out; incomplete datasets: "
+                + ", ".join(target.name for target in pending)
+            )
+        if not announced:
+            log.info("[rank %d] waiting for rank 0 to prepare downloaded datasets", ctx.rank)
+            announced = True
+        time.sleep(ctx.cfg.runtime.barrier_poll_s)

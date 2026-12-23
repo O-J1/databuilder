@@ -6,14 +6,22 @@ import json
 import logging
 import os
 import tarfile
+import time
 import zipfile
+from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 
 import pyarrow as pa
 import pyarrow.parquet as pq
 
+from ..archive_selection import download_archive_source, prepare_filtered_source
 from ..config import ConfigError, DatasetConfig, ImageColumnConfig
+from ..selection_state import (
+    prepare_dataset_selection,
+    validate_dataset_selection,
+    webp_sampling_signature,
+)
 from ..state import RunContext
 from ..utils import IMAGE_SUFFIXES, normalize_relpath, safe_name, sniff_extension
 from ..wds import (
@@ -27,6 +35,9 @@ from ..wds import (
     remove_empty_directories,
     remove_tree_contents,
 )
+from ..webp_sampling import WebPSampler
+from ..whitelist import Whitelist, selection_identity
+from ..whitelist_pool import WhitelistPool
 from .common import (
     MATERIALIZED_MARKER,
     config_layout,
@@ -37,6 +48,7 @@ from .common import (
 )
 
 log = logging.getLogger("databuilder.download")
+SOURCE_READY = ".source-ready.json"
 
 LABEL_COLUMN_CANDIDATES = ("label", "label_name", "class", "category", "target", "cls")
 GENERATOR_COLUMN_CANDIDATES = (
@@ -70,11 +82,50 @@ class TableMap:
 
 
 def run(ctx: RunContext) -> None:
-    """Snapshot and materialize every configured dataset on rank 0 only."""
+    """Acquire sources only; headerscan prepares their canonical image storage."""
     if ctx.rank != 0:
         raise RuntimeError("download.run must only be invoked on rank 0")
     for ds in sorted(ctx.cfg.datasets, key=lambda item: item.name):
         target = ctx.data_dir / ds.name
+        identity = selection_identity(ds)
+        validate_dataset_selection(ds, target, identity)
+        marker = load_marker(target)
+        if is_webdataset(target) or marker.get("storage") == "raw_tar":
+            log.info("dataset %r already prepared, skipping download", ds.name)
+            continue
+        if marker.get("state") == "compacting":
+            raise RuntimeError(f"dataset {ds.name!r} has interrupted shard compaction")
+        if ctx.dry_run:
+            log.info(
+                "dry-run: would acquire %r (%s)", ds.name, ds.repo_id or ds.bucket or ds.path
+            )
+            continue
+        # Completed legacy output can be converted in stage two without fetching
+        # its source again. Do not enumerate/filter image members during download.
+        if marker and marker.get("storage_version") != 2:
+            source = target
+        elif ds.whitelist and ds.format in {"tar", "webdataset"} and not ds.is_local:
+            source = download_archive_source(ctx, ds).root
+        else:
+            source, _ = _source_directory(ctx, ds, allow_download=True)
+        prepare_dataset_selection(ds, target, identity)
+        atomic_json(target / SOURCE_READY, {
+            "source": str(source.absolute()), "request": _source_request(ds),
+        })
+        log.info("dataset %r downloaded; filtering/conversion deferred to headerscan", ds.name)
+
+
+def materialize_downloads(ctx: RunContext, *, ready_only: bool = False) -> None:
+    """Prepare downloaded sources offline on rank zero at the start of headerscan."""
+    if ctx.rank != 0:
+        raise RuntimeError("dataset materialization must only be invoked on rank 0")
+    for ds in sorted(ctx.cfg.datasets, key=lambda item: item.name):
+        target = ctx.data_dir / ds.name
+        if ready_only and not (target / SOURCE_READY).is_file():
+            continue
+        receipt = _source_receipt(ds, target)
+        identity = selection_identity(ds, verify=True)
+        validate_dataset_selection(ds, target, identity)
         marker = load_marker(target)
         if is_webdataset(target) or marker.get("storage") == "raw_tar":
             log.info("dataset %r already prepared, skipping", ds.name)
@@ -97,9 +148,28 @@ def run(ctx: RunContext) -> None:
             log.info("dataset %r migrated to WebDataset: %s", ds.name, stats)
             continue
         if ctx.dry_run:
-            log.info("dry-run: would snapshot/materialize %r (%s)", ds.name, ds.repo_id or ds.path)
+            log.info("dry-run: would prepare downloaded dataset %r", ds.name)
             continue
-        source_dir, cleanup_source = _source_directory(ctx, ds, allow_download=True)
+        if ds.download_only and marker and marker.get("storage_version") != 2:
+            stats = archive_raw_snapshot(target, target, ds.name)
+            _remove_legacy_raw_files(target)
+            atomic_json(target / MATERIALIZED_MARKER, stats)
+            _cleanup_remote_state(ctx, ds)
+            continue
+        if ds.whitelist and ds.format in {"tar", "webdataset"}:
+            prepared = prepare_filtered_source(
+                ctx, ds, allow_download=False, workers=ctx.workers,
+            )
+            stats = _materialize(
+                ctx, ds, prepared.root, target,
+                archive_paths=prepared.archives, selection_stats=prepared.stats,
+            )
+            _cleanup_remote_state(ctx, ds)
+            log.info("dataset %r prepared with whitelist: %s", ds.name, stats)
+            continue
+        source_dir, cleanup_source = _source_directory(ctx, ds, allow_download=False)
+        if receipt and source_dir.resolve() != Path(receipt["source"]).resolve():
+            raise ConfigError(f"dataset {ds.name!r}: acquired source differs; rerun download")
         if ds.download_only:
             stats = archive_raw_snapshot(source_dir, target, ds.name)
             atomic_json(target / MATERIALIZED_MARKER, stats)
@@ -112,11 +182,45 @@ def run(ctx: RunContext) -> None:
         log.info("dataset %r prepared: %s", ds.name, stats)
 
 
+def _source_request(ds: DatasetConfig) -> dict:
+    """Pin acquisition inputs even for datasets without a whitelist policy."""
+    return {
+        "repo_id": ds.repo_id,
+        **({"bucket": ds.bucket} if ds.bucket else {}),
+        "revision": ds.revision,
+        "local_source": str(Path(ds.path).absolute()) if ds.path else "",
+        "format": ds.format, "allow_patterns": list(ds.allow_patterns),
+        "files": [vars(entry) for entry in ds.files],
+        "file_list": vars(ds.file_list) if ds.file_list else None,
+    }
+
+
+def _source_receipt(ds: DatasetConfig, target: Path) -> dict | None:
+    path = target / SOURCE_READY
+    if not path.exists():
+        return None
+    try:
+        receipt = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise ConfigError(f"dataset {ds.name!r}: invalid download receipt at {path}") from exc
+    if (
+        not isinstance(receipt, dict)
+        or receipt.get("request") != _source_request(ds)
+        or not isinstance(receipt.get("source"), str)
+    ):
+        raise ConfigError(f"dataset {ds.name!r}: acquired source changed; rerun download")
+    return receipt
+
+
 def _staging_root(ctx: RunContext) -> Path:
     return ctx.cfg.download.staging_dir or (ctx.data_dir / ".databuilder-staging")
 
 
 def _snapshot_candidates(ctx: RunContext, ds: DatasetConfig) -> tuple[Path, ...]:
+    if ds.files or ds.file_list:
+        from ..http_source import staging_path
+
+        return (staging_path(ctx, ds),)
     return (
         ctx.data_dir / ".hf_snapshots" / ds.name,
         _staging_root(ctx) / ".hf_snapshots" / ds.name,
@@ -132,21 +236,45 @@ def _source_directory(
 ) -> tuple[Path, bool]:
     if ds.is_local:
         return Path(ds.path), False
-    for candidate in _snapshot_candidates(ctx, ds):
-        if _directory_has_files(candidate):
-            log.info("dataset %r: using existing snapshot %s", ds.name, candidate)
-            return candidate, True
+    if ds.files or ds.file_list:
+        from ..http_source import prepare_source
+
+        return prepare_source(ctx, ds, allow_download=allow_download), True
+    existing = next(
+        (candidate for candidate in _snapshot_candidates(ctx, ds)
+         if _directory_has_files(candidate)),
+        None,
+    )
     if not allow_download:
+        if existing is not None:
+            log.info("dataset %r: using existing snapshot %s", ds.name, existing)
+            return existing, True
         raise FileNotFoundError(f"dataset {ds.name!r}: no local snapshot exists")
 
     staging = _staging_root(ctx)
-    local_dir = staging / ".hf_snapshots" / ds.name
+    # A partial snapshot is not a complete dataset. Let Hugging Face reuse its
+    # cache and fetch missing selected files, including CSV label sidecars.
+    local_dir = existing or staging / ".hf_snapshots" / ds.name
     xet_cache = staging / ".hf_xet"
     local_dir.mkdir(parents=True, exist_ok=True)
     xet_cache.mkdir(parents=True, exist_ok=True)
     # Only relocate Xet's cache. All transfer tuning, including high-performance
     # mode, remains at huggingface_hub/user environment defaults.
     os.environ["HF_XET_CACHE"] = str(xet_cache)
+    if ds.bucket:
+        from huggingface_hub import sync_bucket
+
+        sync_bucket(
+            source=ds.bucket,
+            dest=str(local_dir),
+            delete=True,
+            include=list(ds.allow_patterns) or None,
+        )
+        if not _directory_has_files(local_dir):
+            raise ConfigError(
+                f"dataset {ds.name!r}: no files matched bucket source {ds.bucket!r}"
+            )
+        return local_dir, True
     from huggingface_hub import snapshot_download
 
     source_dir = Path(
@@ -171,35 +299,78 @@ def _new_writer(ctx: RunContext, ds: DatasetConfig, target: Path) -> DatasetShar
     )
 
 
+class _SamplingWriter:
+    """Filter encoded images before they reach the canonical shard writer."""
+
+    def __init__(self, writer: DatasetShardWriter, sampler: WebPSampler) -> None:
+        self.writer = writer
+        self.sampler = sampler
+        self.root = writer.root
+
+    def add(self, data: bytes, logical_path: str, label: str, generator: str, **kwargs) -> bool:
+        if not self.sampler.allows(data, logical_path):
+            return False
+        return self.writer.add(data, logical_path, label, generator, **kwargs)
+
+
+_ImageWriter = DatasetShardWriter | _SamplingWriter
+
+
 def _materialize(
-    ctx: RunContext, ds: DatasetConfig, source_dir: Path, target: Path
+    ctx: RunContext, ds: DatasetConfig, source_dir: Path, target: Path,
+    *, archive_paths: tuple[Path, ...] | None = None, selection_stats: dict | None = None,
 ) -> dict:
+    identity = selection_identity(ds)
+    prepare_dataset_selection(ds, target, identity)
     writer = _new_writer(ctx, ds, target)
     # Recover any loose files written by an interrupted pre-WDS materializer.
-    _pack_loose_into(ctx, ds, target, writer)
+    if not ds.whitelist and not ds.archive_labels and not ds.webp_sampling:
+        _pack_loose_into(ctx, ds, target, writer)
+
+    sampler = WebPSampler(
+        dataset=ds.name, lossy_keep_fraction=ds.webp_sampling.lossy_keep_fraction,
+        seed=ds.webp_sampling.seed,
+    ) if ds.webp_sampling is not None else None
+    sink = _SamplingWriter(writer, sampler) if sampler is not None else writer
 
     fmt = ds.format if ds.format != "auto" else _detect_format(source_dir)
     log.info("dataset %r: format=%s source=%s", ds.name, fmt, source_dir)
     target.mkdir(parents=True, exist_ok=True)
     try:
         if fmt == "parquet":
-            stats = _materialize_parquet(ctx, ds, source_dir, writer)
+            stats = _materialize_parquet(ctx, ds, source_dir, sink)
         elif fmt == "arrow":
-            stats = _materialize_arrow(ctx, ds, source_dir, writer)
+            stats = _materialize_arrow(ctx, ds, source_dir, sink)
         elif fmt == "jsonl":
-            stats = _materialize_jsonl(ctx, ds, source_dir, writer)
+            stats = _materialize_jsonl(ctx, ds, source_dir, sink)
         elif fmt == "zip":
-            stats = _materialize_zip(ds, source_dir, writer)
+            stats = _materialize_zip(ds, source_dir, sink)
         elif fmt in {"tar", "webdataset", "multipart_tar"}:
-            stats = _materialize_tar(ds, source_dir, writer, fmt)
+            if ds.whitelist:
+                with WhitelistPool(ds, ctx.workers) as whitelist_pool:
+                    stats = _materialize_tar(
+                        ds, source_dir, sink, fmt,
+                        archive_paths=archive_paths, whitelist_pool=whitelist_pool,
+                    )
+            else:
+                stats = _materialize_tar(ds, source_dir, sink, fmt)
         elif fmt == "multipart_zip":
-            stats = _materialize_multipart_zip(ds, source_dir, writer)
+            stats = _materialize_multipart_zip(ds, source_dir, sink)
         elif fmt == "imagefolder":
-            stats = _materialize_imagefolder(ds, source_dir, writer)
+            stats = _materialize_imagefolder(ds, source_dir, sink, workers=ctx.workers)
         else:
             raise ConfigError(
                 f"dataset {ds.name!r}: unsupported materialization format {fmt!r}"
             )
+        if identity is not None:
+            stats.update(selection_stats or {})
+            stats["whitelist"] = identity
+        if sampler is not None:
+            stats["webp_sampling"] = {
+                **webp_sampling_signature(ds), "count_scope": "materialization_pass",
+                "counts": dict(sampler.stats),
+            }
+            log.info("dataset %r WebP sampling: %s", ds.name, sampler.stats)
         result = writer.finalize(stats)
         remove_empty_directories(target)
         return result
@@ -236,6 +407,12 @@ def _pack_loose_into(
 
 
 def migrate_loose_dataset(ctx: RunContext, ds: DatasetConfig, target: Path) -> dict:
+    if ds.whitelist or ds.archive_labels or ds.webp_sampling:
+        raise ConfigError(
+            f"dataset {ds.name!r}: cannot migrate loose output with a whitelist, "
+            "archive labels, or WebP sampling; "
+            "rebuild from the configured source into a fresh output"
+        )
     writer = _new_writer(ctx, ds, target)
     try:
         packed = _pack_loose_into(ctx, ds, target, writer)
@@ -302,12 +479,27 @@ def migrate_existing(ctx: RunContext) -> list[dict]:
     results: list[dict] = []
     for ds in sorted(ctx.cfg.datasets, key=lambda item: item.name):
         target = ctx.data_dir / ds.name
+        identity = selection_identity(ds, verify=True)
+        validate_dataset_selection(ds, target, identity)
         marker = load_marker(target)
         if is_webdataset(target) or marker.get("storage") == "raw_tar":
             results.append({"dataset": ds.name, "status": "already_complete"})
             continue
         if marker.get("storage") == "webdataset" and marker.get("state") == "compacting":
             results.append({"dataset": ds.name, "status": "compaction_in_progress"})
+            continue
+        if ds.whitelist and ds.format in {"tar", "webdataset"}:
+            try:
+                prepared = prepare_filtered_source(ctx, ds, allow_download=False)
+            except FileNotFoundError:
+                results.append({"dataset": ds.name, "status": "needs_download"})
+                continue
+            stats = _materialize(
+                ctx, ds, prepared.root, target,
+                archive_paths=prepared.archives, selection_stats=prepared.stats,
+            )
+            _cleanup_remote_state(ctx, ds)
+            results.append({"dataset": ds.name, "status": "migrated", **stats})
             continue
         loose = target.is_dir() and next(iter_dataset_images(target, ds), None) is not None
         if ds.download_only and target.is_dir() and marker and not loose:
@@ -352,7 +544,10 @@ def _remove_legacy_raw_files(target: Path) -> None:
     raw = (target / "raw").resolve()
     for path in sorted(target.rglob("*"), key=lambda item: len(item.parts), reverse=True):
         resolved = path.resolve()
-        if resolved == raw or resolved.is_relative_to(raw) or path.name == MATERIALIZED_MARKER:
+        if (
+            resolved == raw or resolved.is_relative_to(raw)
+            or path.name in {MATERIALIZED_MARKER, SOURCE_READY}
+        ):
             continue
         if path.is_file() or path.is_symlink():
             path.unlink(missing_ok=True)
@@ -516,7 +711,7 @@ class _RowMaterializer:
         self,
         ctx: RunContext,
         ds: DatasetConfig,
-        writer: DatasetShardWriter,
+        writer: _ImageWriter,
         source_dir: Path,
         mapping: TableMap,
     ) -> None:
@@ -631,7 +826,7 @@ def _selected_columns(ds: DatasetConfig, mapping: TableMap) -> list[str]:
 
 
 def _materialize_parquet(
-    ctx: RunContext, ds: DatasetConfig, source_dir: Path, shard_writer: DatasetShardWriter
+    ctx: RunContext, ds: DatasetConfig, source_dir: Path, shard_writer: _ImageWriter
 ) -> dict:
     files = sorted(source_dir.rglob("*.parquet"))
     if not files:
@@ -664,7 +859,7 @@ def _open_arrow(path: Path):
 
 
 def _materialize_arrow(
-    ctx: RunContext, ds: DatasetConfig, source_dir: Path, shard_writer: DatasetShardWriter
+    ctx: RunContext, ds: DatasetConfig, source_dir: Path, shard_writer: _ImageWriter
 ) -> dict:
     files = sorted(source_dir.rglob("*.arrow"))
     if not files:
@@ -694,7 +889,7 @@ def _materialize_arrow(
 
 
 def _materialize_jsonl(
-    ctx: RunContext, ds: DatasetConfig, source_dir: Path, shard_writer: DatasetShardWriter
+    ctx: RunContext, ds: DatasetConfig, source_dir: Path, shard_writer: _ImageWriter
 ) -> dict:
     files = sorted(source_dir.rglob("*.jsonl"))
     if not files:
@@ -757,17 +952,36 @@ def _archive_meta(ds: DatasetConfig, relative: str) -> tuple[str, str]:
     return resolve_meta(ds, tuple(Path(relative).parts), config_layout(ds))
 
 
+class _DiscardArchiveMetadata:
+    """Read-only consumers need image metadata, without copying archive sidecars."""
+
+    relative_path = ""
+
+    def add(self, member, stream=None) -> None:
+        pass
+
+
+def _archive_metadata(writer, source_archive: str, preserve_metadata: bool):
+    if preserve_metadata:
+        return ArchiveMetadataWriter(writer.root, source_archive)
+    return nullcontext(_DiscardArchiveMetadata())
+
+
 def _materialize_zip(
-    ds: DatasetConfig, source_dir: Path, writer: DatasetShardWriter
+    ds: DatasetConfig, source_dir: Path, writer: _ImageWriter,
+    *, preserve_metadata: bool = True,
 ) -> dict:
+    from ..archive_labels import ArchiveLabelReader
+
     written = 0
+    labels = ArchiveLabelReader(ds, source_dir) if ds.archive_labels else None
     archives = sorted(source_dir.rglob("*.zip"))
     if not archives:
         raise ConfigError(f"dataset {ds.name!r}: no zip files under {source_dir}")
     for zip_path in archives:
         prefix = normalize_relpath(zip_path.relative_to(source_dir))
-        with zipfile.ZipFile(zip_path) as archive, ArchiveMetadataWriter(
-            writer.root, prefix
+        with zipfile.ZipFile(zip_path) as archive, _archive_metadata(
+            writer, prefix, preserve_metadata
         ) as sidecars:
             seen = set()
             for member in archive.infolist():
@@ -791,6 +1005,8 @@ def _materialize_zip(
                 seen.add(safe_member)
                 relative = normalize_relpath(Path(prefix) / safe_member)
                 label, generator = _archive_meta(ds, relative)
+                if labels is not None:
+                    label = labels.label_for(safe_member)
                 with archive.open(member) as src:
                     data = copy_stream(src)
                 if writer.add(
@@ -804,6 +1020,8 @@ def _materialize_zip(
                     },
                 ):
                     written += 1
+    if labels is not None:
+        labels.finish()
     return {"format": "zip", "written_from_source": written}
 
 
@@ -817,12 +1035,16 @@ def _tar_files(source_dir: Path) -> list[Path]:
 
 
 def _materialize_tar(
-    ds: DatasetConfig, source_dir: Path, writer: DatasetShardWriter, fmt: str
+    ds: DatasetConfig, source_dir: Path, writer: _ImageWriter, fmt: str,
+    *, archive_paths: tuple[Path, ...] | None = None, whitelist: Whitelist | None = None,
+    whitelist_pool: WhitelistPool | None = None,
+    preserve_metadata: bool = True,
 ) -> dict:
     written = 0
-    archives = _tar_files(source_dir)
-    if not archives:
+    archives = _tar_files(source_dir) if archive_paths is None else list(archive_paths)
+    if not archives and archive_paths is None:
         raise ConfigError(f"dataset {ds.name!r}: no tar files under {source_dir}")
+    filter_counts = {"images_examined": 0, "images_excluded": 0}
 
     if fmt == "multipart_tar":
         # Some repositories use `split` to cut one tar byte stream into numbered
@@ -832,7 +1054,9 @@ def _materialize_tar(
         joined = _MultipartFile(archives)
         try:
             with tarfile.open(fileobj=joined, mode="r:*") as archive:
-                written += _copy_tar_images(ds, archive, writer, prefix, prefix)
+                written += _copy_tar_images(
+                    ds, archive, writer, prefix, prefix, preserve_metadata=preserve_metadata,
+                )
         except tarfile.ReadError as exc:
             raise ConfigError(
                 f"dataset {ds.name!r}: concatenated tar stream is unreadable across "
@@ -844,10 +1068,16 @@ def _materialize_tar(
 
     for tar_path in archives:
         relative_archive = normalize_relpath(tar_path.relative_to(source_dir))
+        started = time.monotonic()
+        before = dict(filter_counts)
+        previous_written = written
         try:
             with tarfile.open(tar_path, "r:*") as archive:
                 written += _copy_tar_images(
-                    ds, archive, writer, relative_archive, relative_archive
+                    ds, archive, writer, relative_archive, relative_archive,
+                    whitelist=whitelist, filter_counts=filter_counts,
+                    whitelist_pool=whitelist_pool,
+                    preserve_metadata=preserve_metadata,
                 )
         except tarfile.ReadError as exc:
             raise ConfigError(
@@ -855,20 +1085,189 @@ def _materialize_tar(
                 "If these are numbered chunks of one tar stream, set "
                 "format = 'multipart_tar'."
             ) from exc
-    return {"format": fmt, "written_from_source": written}
+        log.info(
+            "dataset %r archive %s: examined=%d excluded=%d written=%d elapsed=%.1fs",
+            ds.name, relative_archive,
+            filter_counts["images_examined"] - before["images_examined"],
+            filter_counts["images_excluded"] - before["images_excluded"],
+            written - previous_written, time.monotonic() - started,
+        )
+    stats = {"format": fmt, "written_from_source": written, **filter_counts}
+    if ds.format == "webdataset" and ds.columns:
+        # Explicit fields are recorded in the canonical index, not path folders.
+        stats["layout"] = {"label_dir": False, "generator_dir": False}
+    return stats
+
+
+def _copy_webdataset_fields(
+    ds: DatasetConfig, archive: tarfile.TarFile, writer: _ImageWriter,
+    prefix: str, source_archive: str, *, filter_counts: dict | None = None,
+    preserve_metadata: bool = True,
+) -> int:
+    """Read grouped <key>.<field> samples, retaining only one image at a time."""
+    if not ds.image_column:
+        raise ConfigError(f"dataset {ds.name!r}: explicit WebDataset columns require columns.image")
+    if ds.row_filter or ds.row_exclude or ds.images or ds.whitelist:
+        raise ConfigError(
+            f"dataset {ds.name!r}: explicit WebDataset fields do not support "
+            "row filters, images, or whitelists"
+        )
+    if not ds.label_column and ds.label not in {"real", "fake", "unknown"}:
+        raise ConfigError(
+            f"dataset {ds.name!r}: explicit WebDataset fields require a static label "
+            "or columns.label"
+        )
+    if ds.source_split and not ds.split_column:
+        raise ConfigError(
+            f"dataset {ds.name!r}: WebDataset source_split requires columns.split"
+        )
+    required = set(ds.columns.values())
+    if len(required) != len(ds.columns) or any(
+        field.startswith(".") or "/" in field or "\\" in field for field in required
+    ):
+        raise ConfigError(
+            f"dataset {ds.name!r}: WebDataset columns must name distinct member suffixes"
+        )
+
+    current_key: str | None = None
+    fields: dict[str, bytes] = {}
+    seen_fields: set[str] = set()
+    completed_keys: set[str] = set()
+    image_member = ""
+    written = 0
+
+    def emit(sidecar_path: str) -> int:
+        if current_key is None:
+            return 0
+        missing = required - fields.keys()
+        if missing:
+            raise ConfigError(
+                f"dataset {ds.name!r}: WebDataset sample {current_key!r} in "
+                f"{source_archive} is missing configured fields {sorted(missing)}"
+            )
+        values = {}
+        for role, field in ds.columns.items():
+            if role == "image":
+                continue
+            try:
+                values[role] = fields[field].decode("utf-8").strip()
+            except UnicodeDecodeError as exc:
+                raise ConfigError(
+                    f"dataset {ds.name!r}: WebDataset field {current_key}.{field} "
+                    "must contain UTF-8 text"
+                ) from exc
+            if not values[role]:
+                raise ConfigError(
+                    f"dataset {ds.name!r}: empty WebDataset field {current_key}.{field}"
+                )
+        data = fields[ds.image_column]
+        if not data:
+            raise ConfigError(f"dataset {ds.name!r}: empty WebDataset image {image_member!r}")
+        label = ds.label
+        if ds.label_column:
+            label = label_from_value(ds, values["label"])
+            if label is None:
+                raise ConfigError(
+                    f"dataset {ds.name!r}: unrecognized WebDataset label {values['label']!r}"
+                )
+        source_split = values.get("split", "")
+        if ds.source_split and source_split != ds.source_split:
+            if filter_counts is not None:
+                filter_counts["images_excluded"] += 1
+            return 0
+        relative = normalize_relpath(Path(prefix) / (current_key + sniff_extension(data)))
+        return int(writer.add(
+            data, f"{ds.name}/{relative}", label,
+            values.get("generator", ds.generator or ds.name), source_split=source_split,
+            metadata={
+                "source_archive": source_archive, "source_member": image_member,
+                "source_key": current_key, "archive_metadata": sidecar_path,
+            },
+        ))
+
+    with _archive_metadata(writer, source_archive, preserve_metadata) as sidecars:
+        for member in archive:
+            normalized = member.name.replace("\\", "/")
+            if not member.isfile():
+                normalized = normalized.rstrip("/")
+            if (normalized.startswith("/") or ":" in normalized.split("/", 1)[0]
+                    or any(part in {"", ".", ".."} for part in normalized.split("/"))):
+                raise ConfigError(f"unsafe WebDataset member {member.name!r} in {source_archive}")
+            parent, _, basename = normalized.rpartition("/")
+            stem, separator, field = basename.partition(".")
+            if not member.isfile():
+                if separator and field in required:
+                    raise ConfigError(f"configured WebDataset member {member.name!r} is not a file")
+                sidecars.add(member)
+                continue
+            src = archive.extractfile(member)
+            if src is None:
+                raise ConfigError(f"unreadable WebDataset member {member.name!r} in {source_archive}")
+            with src:
+                if not separator or not stem or not field:
+                    sidecars.add(member, src)
+                    continue
+                key = f"{parent}/{stem}" if parent else stem
+                if key != current_key:
+                    written += emit(sidecars.relative_path)
+                    if current_key is not None:
+                        completed_keys.add(current_key)
+                    if key in completed_keys:
+                        raise ConfigError(
+                            f"WebDataset sample {key!r} is repeated or not grouped in {source_archive}"
+                        )
+                    current_key = key
+                    fields.clear()
+                    seen_fields.clear()
+                if field in seen_fields:
+                    raise ConfigError(f"duplicate WebDataset field {member.name!r} in {source_archive}")
+                seen_fields.add(field)
+                if field == ds.image_column:
+                    fields[field] = copy_stream(src)
+                    image_member = member.name
+                    if filter_counts is not None:
+                        filter_counts["images_examined"] += 1
+                elif field in required:
+                    # Generator/label/split are small text, never image-sized blobs.
+                    if member.size > 1024 * 1024:
+                        raise ConfigError(f"WebDataset text field {member.name!r} exceeds 1 MiB")
+                    fields[field] = src.read(1024 * 1024 + 1)
+                    if len(fields[field]) > 1024 * 1024:
+                        raise ConfigError(f"WebDataset text field {member.name!r} exceeds 1 MiB")
+                    sidecars.add(member, io.BytesIO(fields[field]))
+                else:
+                    sidecars.add(member, src)
+        written += emit(sidecars.relative_path)
+    if current_key is None:
+        raise ConfigError(f"dataset {ds.name!r}: no grouped WebDataset samples in {source_archive}")
+    return written
 
 
 def _copy_tar_images(
     ds: DatasetConfig,
     archive: tarfile.TarFile,
-    writer: DatasetShardWriter,
+    writer: _ImageWriter,
     prefix: str,
     source_archive: str,
+    *, whitelist: Whitelist | None = None, filter_counts: dict | None = None,
+    whitelist_pool: WhitelistPool | None = None,
+    preserve_metadata: bool = True,
 ) -> int:
+    if ds.format == "webdataset" and ds.columns:
+        if whitelist is not None or whitelist_pool is not None:
+            raise ConfigError("explicit WebDataset fields do not support whitelists")
+        return _copy_webdataset_fields(
+            ds, archive, writer, prefix, source_archive, filter_counts=filter_counts,
+            preserve_metadata=preserve_metadata,
+        )
     written = 0
     seen = set()
-    with ArchiveMetadataWriter(writer.root, source_archive) as sidecars:
-        for member in archive:
+    if whitelist_pool is not None:
+        members = whitelist_pool.filter_members(archive)
+    else:
+        members = ((member, True) for member in archive)
+    with _archive_metadata(writer, source_archive, preserve_metadata) as sidecars:
+        for member, allowed in members:
             safe_member = _safe_member_name(member.name)
             if safe_member is None:
                 log.warning("skipping unsafe tar entry %r", member.name)
@@ -877,6 +1276,15 @@ def _copy_tar_images(
                 # Preserve directories and link descriptions without following links.
                 sidecars.add(member)
                 continue
+            if Path(member.name).suffix.lower() in IMAGE_SUFFIXES:
+                if filter_counts is not None:
+                    filter_counts["images_examined"] += 1
+                if not allowed or (
+                    whitelist is not None and not whitelist.allows_member(safe_member)
+                ):
+                    if filter_counts is not None:
+                        filter_counts["images_excluded"] += 1
+                    continue
             src = archive.extractfile(member)
             if src is None:
                 raise ConfigError(f"unreadable tar entry {member.name!r} in {source_archive}")
@@ -983,7 +1391,7 @@ def _metadata_members(path: Path, output_column: str) -> set[str]:
 
 
 def _materialize_multipart_zip(
-    ds: DatasetConfig, source_dir: Path, writer: DatasetShardWriter
+    ds: DatasetConfig, source_dir: Path, writer: _ImageWriter
 ) -> dict:
     parts = sorted(source_dir.glob(ds.multipart_glob))
     metadata = source_dir / ds.metadata_file
@@ -1030,15 +1438,15 @@ def _materialize_multipart_zip(
 
 
 def _materialize_imagefolder(
-    ds: DatasetConfig, source_dir: Path, writer: DatasetShardWriter
+    ds: DatasetConfig, source_dir: Path, writer: _ImageWriter, *, workers: int = 1,
 ) -> dict:
     source = source_dir / ds.image_dir if ds.image_dir else source_dir
     if not source.exists():
         raise RuntimeError(f"image_dir {source} does not exist for dataset {ds.name!r}")
     moved = 0
-    for path in sorted(source.rglob("*")):
-        if not path.is_file() or path.suffix.lower() not in IMAGE_SUFFIXES:
-            continue
+    examined = 0
+    for path in iter_dataset_images(source, ds, workers=workers):
+        examined += 1
         relative = normalize_relpath(path.relative_to(source))
         label, generator = _archive_meta(ds, relative)
         delete_source = path if (not ds.is_local or ds.allow_delete) else None
@@ -1051,7 +1459,7 @@ def _materialize_imagefolder(
             delete_source=delete_source,
         ):
             moved += 1
-    if moved == 0:
+    if moved == 0 and not ds.whitelist and not (ds.webp_sampling and examined):
         raise RuntimeError(
             f"No images found for dataset {ds.name!r} under {source}. "
             "Specify image_dir in the config."

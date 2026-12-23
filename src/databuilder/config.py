@@ -1,10 +1,13 @@
 from __future__ import annotations
 
 import dataclasses
+import re
+import string
 import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 CSV_MAX_ROWS = 1_000_000
 
@@ -249,10 +252,140 @@ class ImageColumnConfig:
 
 
 @dataclass(frozen=True)
+class WhitelistConfig:
+    """A portable image-ID whitelist, optionally paired with archive indexes."""
+
+    path: str
+    index_glob: str = ""
+    archive_template: str = ""
+    id_modulus: int = 0
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.path, str) or not self.path.strip():
+            raise ConfigError("datasets.whitelist.path must be a non-empty path")
+        if not isinstance(self.index_glob, str) or not isinstance(self.archive_template, str):
+            raise ConfigError("whitelist index_glob and archive_template must be strings")
+        if type(self.id_modulus) is not int or not 0 <= self.id_modulus < 2**63:
+            raise ConfigError("whitelist id_modulus must be a non-negative signed 64-bit integer")
+        if self.id_modulus and self.index_glob:
+            raise ConfigError("whitelist id_modulus and index_glob are mutually exclusive")
+        if self.id_modulus and not self.archive_template:
+            raise ConfigError("whitelist id_modulus requires archive_template")
+        if not self.id_modulus and bool(self.index_glob) != bool(self.archive_template):
+            raise ConfigError("whitelist index_glob and archive_template must be set together")
+        if self.archive_template:
+            try:
+                parts = list(string.Formatter().parse(self.archive_template))
+            except ValueError as exc:
+                raise ConfigError("whitelist archive_template has invalid format syntax") from exc
+            fields = [
+                (name, spec, conversion) for _, name, spec, conversion in parts if name is not None
+            ]
+            allowed = {("bucket", "", None), ("bucket", "04d", None)} if self.id_modulus else {
+                ("stem", "", None)
+            }
+            if not fields or any(field not in allowed for field in fields):
+                expected = "{bucket} or {bucket:04d}" if self.id_modulus else "{stem}"
+                raise ConfigError(f"whitelist archive_template only supports the {expected} field")
+            rendered = self.archive_template.format(bucket=0, stem="index")
+            for name, value in (
+                ("index_glob", self.index_glob), ("archive_template", rendered)
+            ):
+                if value.startswith(("/", "\\")) or "\\" in value or ":" in value:
+                    raise ConfigError(f"whitelist {name} must be a relative POSIX path")
+                if ".." in value.split("/"):
+                    raise ConfigError(f"whitelist {name} cannot contain '..'")
+
+
+@dataclass(frozen=True)
+class SourceFileConfig:
+    """A downloadable source file, with optional publisher integrity metadata."""
+
+    url: str
+    filename: str
+    checksum: str = ""
+    size: int = 0
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.url, str):
+            raise ConfigError("datasets.files.url must be an HTTP(S) URL")
+        parsed = urlsplit(self.url)
+        if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+            raise ConfigError("datasets.files.url must be an HTTP(S) URL")
+        if (
+            not isinstance(self.filename, str) or not self.filename
+            or self.filename.startswith(".")
+            or any(char in self.filename for char in '/\\:\0')
+            or self.filename.endswith((".partial", ".partial.json"))
+        ):
+            raise ConfigError("datasets.files.filename must be a plain source filename")
+        if not isinstance(self.checksum, str) or (self.checksum and not re.fullmatch(
+            r"(?:md5:[0-9a-fA-F]{32}|sha256:[0-9a-fA-F]{64})", self.checksum
+        )):
+            raise ConfigError("datasets.files.checksum must be md5:<hex> or sha256:<hex>")
+        if type(self.size) is not int or self.size < 0:
+            raise ConfigError("datasets.files.size must be a non-negative byte count")
+
+
+@dataclass(frozen=True)
+class FileListConfig:
+    """Publisher CSV containing one source-file URL per row."""
+
+    url: str
+    column: str
+    checksum: str = ""
+
+    def __post_init__(self) -> None:
+        SourceFileConfig(self.url, "file-list.csv", self.checksum)
+        if not isinstance(self.column, str) or not self.column.strip():
+            raise ConfigError("datasets.file_list.column must be a non-empty CSV column")
+
+
+@dataclass(frozen=True)
+class ArchiveLabelsConfig:
+    """Ground truth joined to archive images by filename."""
+
+    path: str
+    filename_column: str
+    label_column: str
+
+    def __post_init__(self) -> None:
+        if (
+            not isinstance(self.path, str) or not self.path
+            or self.path.startswith(("/", "\\"))
+            or any(char in self.path for char in "\\:\0")
+            or any(part in {"", ".", ".."} for part in self.path.split("/"))
+        ):
+            raise ConfigError("datasets.archive_labels.path must be a relative source path")
+        if any(not isinstance(value, str) or not value.strip()
+               for value in (self.filename_column, self.label_column)):
+            raise ConfigError("datasets.archive_labels needs filename_column and label_column")
+
+
+@dataclass(frozen=True)
+class WebPSamplingConfig:
+    """Dataset-local retention of lossy WebP; lossless images are never sampled."""
+
+    lossy_keep_fraction: float
+    seed: int = 42
+
+    def __post_init__(self) -> None:
+        if (
+            type(self.lossy_keep_fraction) not in (int, float)
+            or not 0 <= self.lossy_keep_fraction <= 1
+        ):
+            raise ConfigError("webp_sampling.lossy_keep_fraction must be a number in [0, 1]")
+        if type(self.seed) is not int or not 0 <= self.seed < 2**63:
+            raise ConfigError("webp_sampling.seed must be a non-negative signed 64-bit integer")
+        object.__setattr__(self, "lossy_keep_fraction", float(self.lossy_keep_fraction))
+
+
+@dataclass(frozen=True)
 class DatasetConfig:
     name: str
     label: str
     repo_id: str = ""
+    bucket: str = ""
     path: str = ""
     generator: str = ""
     format: str = "auto"
@@ -272,8 +405,43 @@ class DatasetConfig:
     multipart_glob: str = ""
     columns: dict = field(default_factory=dict)
     label_map: dict = field(default_factory=dict)
+    whitelist: WhitelistConfig | None = None
+    files: tuple[SourceFileConfig, ...] = ()
+    file_list: FileListConfig | None = None
+    archive_labels: ArchiveLabelsConfig | None = None
+    webp_sampling: WebPSamplingConfig | None = None
 
     def __post_init__(self) -> None:
+        if self.webp_sampling is not None and not isinstance(self.webp_sampling, WebPSamplingConfig):
+            object.__setattr__(
+                self, "webp_sampling",
+                _build(WebPSamplingConfig, self.webp_sampling, "datasets.webp_sampling"),
+            )
+        if self.archive_labels is not None and not isinstance(
+            self.archive_labels, ArchiveLabelsConfig
+        ):
+            object.__setattr__(
+                self, "archive_labels",
+                _build(ArchiveLabelsConfig, self.archive_labels, "datasets.archive_labels"),
+            )
+        if self.file_list is not None and not isinstance(self.file_list, FileListConfig):
+            object.__setattr__(
+                self, "file_list", _build(FileListConfig, self.file_list, "datasets.file_list")
+            )
+        files = tuple(
+            entry if isinstance(entry, SourceFileConfig)
+            else _build(SourceFileConfig, entry, "datasets.files")
+            for entry in self.files
+        )
+        object.__setattr__(self, "files", files)
+        if len({entry.filename.casefold() for entry in files}) != len(files):
+            raise ConfigError(f"dataset {self.name!r}: files must have unique filenames")
+        if self.whitelist is not None and not isinstance(self.whitelist, WhitelistConfig):
+            if not isinstance(self.whitelist, dict):
+                raise ConfigError(f"dataset {self.name!r}: whitelist must be a table")
+            object.__setattr__(
+                self, "whitelist", _build(WhitelistConfig, self.whitelist, "datasets.whitelist")
+            )
         object.__setattr__(self, "allow_patterns", tuple(self.allow_patterns))
         images = tuple(
             image if isinstance(image, ImageColumnConfig) else ImageColumnConfig(**image)
@@ -297,15 +465,73 @@ class DatasetConfig:
         object.__setattr__(self, "row_exclude", row_exclude)
         if not self.name:
             raise ConfigError("datasets entries need a non-empty name")
-        if bool(self.repo_id) == bool(self.path):
+        if self.bucket:
+            if not isinstance(self.bucket, str):
+                raise ConfigError(
+                    f"dataset {self.name!r}: bucket must be a valid "
+                    "hf://buckets/<namespace>/<bucket>[/<prefix>] URI"
+                )
+            bucket = self.bucket.rstrip("/")
+            object.__setattr__(self, "bucket", bucket)
+            prefix = "hf://buckets/"
+            remainder = bucket.removeprefix(prefix) if bucket.startswith(prefix) else ""
+            parts = remainder.split("/") if remainder else []
+            if (
+                not bucket.startswith(prefix)
+                or any(ch in bucket for ch in ("\\", "\0"))
+                or len(parts) < 2
+                or any(part.strip() != part or part in {"", ".", ".."} for part in parts)
+            ):
+                raise ConfigError(
+                    f"dataset {self.name!r}: bucket must be a valid "
+                    "hf://buckets/<namespace>/<bucket>[/<prefix>] URI"
+                )
+        if sum(map(bool, (self.repo_id, self.bucket, self.path, self.files, self.file_list))) != 1:
             raise ConfigError(
-                f"dataset {self.name!r}: set exactly one of repo_id (HuggingFace) "
-                "or path (local directory)"
+                f"dataset {self.name!r}: set exactly one of repo_id (HuggingFace), "
+                "bucket (HuggingFace Storage Bucket), path (local directory), "
+                "files (HTTP downloads), or file_list (publisher CSV)"
+            )
+        if self.bucket and self.revision:
+            raise ConfigError(
+                f"dataset {self.name!r}: storage buckets are non-versioned and "
+                "do not support revision"
             )
         if self.format not in DATASET_FORMATS:
             raise ConfigError(
                 f"dataset {self.name!r}: format must be one of {sorted(DATASET_FORMATS)}"
             )
+        if self.webp_sampling is not None and (self.download_only or self.format == "raw"):
+            raise ConfigError("webp_sampling requires image materialization, not raw/download_only")
+        if self.archive_labels is not None and (self.format != "zip" or self.label != "auto"):
+            raise ConfigError("archive_labels requires format = 'zip' and label = 'auto'")
+        if self.whitelist is not None:
+            if self.bucket:
+                raise ConfigError(
+                    "whitelist selection does not support storage bucket sources"
+                )
+            if self.files or self.file_list:
+                raise ConfigError("whitelist selection does not support direct HTTP sources")
+            if self.format not in {"tar", "webdataset", "imagefolder"}:
+                raise ConfigError(
+                    f"dataset {self.name!r}: whitelist requires format = 'tar', 'webdataset', "
+                    "or a local 'imagefolder'"
+                )
+            if self.format == "imagefolder" and (
+                self.repo_id or self.whitelist.index_glob or self.whitelist.id_modulus
+            ):
+                raise ConfigError(
+                    f"dataset {self.name!r}: whitelisted imagefolder must be local "
+                    "and cannot configure archive indexes"
+                )
+            if self.repo_id and (
+                not re.fullmatch(r"[0-9a-fA-F]{40}", self.revision)
+                or not (self.whitelist.index_glob or self.whitelist.id_modulus)
+            ):
+                raise ConfigError(
+                    f"dataset {self.name!r}: remote whitelist requires a pinned 40-character "
+                    "commit revision and index_glob or id_modulus with archive_template"
+                )
         if self.path and self.format == "auto":
             raise ConfigError(
                 f"dataset {self.name!r}: local datasets need an explicit format "
@@ -472,6 +698,18 @@ def load_config(path: Path | str, overrides: dict[str, Any] | None = None) -> Co
             )
     datasets = tuple(
         _build(DatasetConfig, entry, f"datasets[{i}]") for i, entry in enumerate(datasets_raw)
+    )
+    datasets = tuple(
+        dataclasses.replace(
+            ds,
+            whitelist=dataclasses.replace(
+                ds.whitelist,
+                path=str((path.resolve().parent / ds.whitelist.path).resolve()),
+            ),
+        )
+        if ds.whitelist is not None and not Path(ds.whitelist.path).is_absolute()
+        else ds
+        for ds in datasets
     )
     names = [ds.name for ds in datasets]
     if len(names) != len(set(names)):

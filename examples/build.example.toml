@@ -126,3 +126,13 @@ path = "D:/aigc-dataset/holdout"
 format = "imagefolder"
 label = "folder"
 assign_split = "test"
+
+# Private or public Hugging Face Storage Bucket (non-versioned Xet object store).
+# Authenticate via `hf auth login` or `HF_TOKEN`; never store tokens in TOML.
+[[datasets]]
+name = "bucket-example"
+bucket = "hf://buckets/namespace/my-private-bucket/my-dataset"
+format = "webdataset"
+allow_patterns = ["*.tar", "**/*.tar"]
+label = "fake"
+generator = "my-generator"

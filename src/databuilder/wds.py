@@ -399,6 +399,8 @@ class DatasetShardWriter:
         source_split: str = "",
         metadata: Mapping[str, object] | None = None,
         delete_source: Path | None = None,
+        dataset: str | None = None,
+        label_id: int | None = None,
     ) -> bool:
         logical_path = normalize_relpath(logical_path)
         if self.contains(logical_path):
@@ -408,14 +410,17 @@ class DatasetShardWriter:
             return False
 
         ident = image_id(logical_path)
+        sample_dataset = self.dataset if dataset is None else dataset
         key = f"{ident:016x}"
         extension = _safe_extension(logical_path, data)
         member = f"{key}{extension}"
         sample_meta = {
             "__key__": key, "image_id": str(ident), "path": logical_path,
-            "dataset": self.dataset, "label": label, "generator": generator,
+            "dataset": sample_dataset, "label": label, "generator": generator,
             "source_split": source_split,
         }
+        if label_id is not None:
+            sample_meta["label_id"] = label_id
         if metadata:
             sample_meta["source_metadata"] = _jsonable(metadata)
         metadata_bytes = json.dumps(
@@ -443,7 +448,7 @@ class DatasetShardWriter:
         self._rows.append(
             {
                 "path": logical_path, "image_id_hex": f"{ident:016x}",
-                "dataset": self.dataset, "label": str(label), "generator": str(generator),
+                "dataset": sample_dataset, "label": str(label), "generator": str(generator),
                 "source_split": str(source_split or ""),
                 "shard": normalize_relpath(self._final.relative_to(self.root)),
                 "member": member, "offset": data_offset, "size": len(data),

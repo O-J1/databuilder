@@ -74,8 +74,30 @@ def _make_context(args: argparse.Namespace) -> RunContext:
     cfg = load_config(args.config, overrides)
     validate_local_datasets(cfg)  # fail fast before any stage runs
     ctx = RunContext(cfg=cfg, dry_run=args.dry_run)
-    ctx.ensure_run_meta()
+    selections = _validate_selection_targets(
+        ctx, verify=ctx.rank == 0, check_targets=ctx.rank == 0
+    )
+    ctx.ensure_run_meta(selections)
     return ctx
+
+
+def _validate_selection_targets(
+    ctx: RunContext, *, verify: bool = False, check_targets: bool = True
+) -> dict:
+    from .selection_state import selection_signature, validate_selection_targets
+    from .whitelist import run_selection_identities
+
+    identities = run_selection_identities(ctx.cfg, verify=verify)
+    # At startup, workers may observe rank 0 between creating a target and
+    # publishing its selection marker. Check those targets after the download
+    # barrier in _execute; headerscan separately waits for canonical preparation.
+    # Artifact and run identities are still checked now.
+    if check_targets:
+        validate_selection_targets(ctx.cfg, identities)
+    return {
+        ds.name: selection_signature(ds, identities.get(ds.name))
+        for ds in ctx.cfg.datasets if ds.name in identities or ds.webp_sampling is not None
+    }
 
 
 def _stage_runner(name: str):
@@ -84,6 +106,10 @@ def _stage_runner(name: str):
 
 
 def _execute(ctx: RunContext, name: str) -> None:
+    # Workers can arrive before rank 0 creates run.json. Recheck after the
+    # dependency barrier, including when this stage already has a SUCCESS file.
+    selections = _validate_selection_targets(ctx)
+    ctx.ensure_run_meta(selections, require_existing=True)
     if ctx.rank_done(name):
         log.info("[rank %d] stage %r already complete, skipping", ctx.rank, name)
         return
@@ -128,8 +154,15 @@ def cmd_storage(args: argparse.Namespace) -> int:
     """Inspect or migrate local storage without contacting Hugging Face."""
     from .stages.download import inventory, migrate_existing
 
+    _require_rank_zero("storage")
     cfg = load_config(args.config, {"rank": 0, "world_size": 1})
     ctx = RunContext(cfg=cfg, dry_run=args.dry_run)
+    selections = _validate_selection_targets(
+        ctx, verify=args.action != "inventory" and not args.dry_run
+    )
+    # Storage can inspect a multi-node run from one process without changing
+    # its pinned world size, but must still reject stale selection state.
+    ctx.validate_run_selections(selections)
     if args.action == "compact":
         if args.dry_run:
             rows = inventory(ctx)
@@ -150,6 +183,56 @@ def cmd_storage(args: argparse.Namespace) -> int:
     needs_download = sum(row.get("status") in {"missing", "needs_download"} for row in rows)
     if needs_download:
         log.warning("%d dataset(s) have no locally recoverable source", needs_download)
+    return 0
+
+
+def _require_rank_zero(command: str) -> None:
+    found = _env_int(*RANK_ENV_VARS)
+    if found is not None and found[0] != 0:
+        raise ConfigError(f"{command} only runs on rank 0; use a single process.")
+
+
+def cmd_subsample(args: argparse.Namespace) -> int:
+    from .subsample import subsample
+
+    _require_rank_zero("subsample")
+    cfg = load_config(args.config, {"rank": 0, "world_size": 1})
+    try:
+        result = subsample(
+            cfg, args.output, args.count, seed=args.seed,
+            target_shard_bytes=args.target_shard_bytes,
+            max_samples_per_shard=args.max_samples_per_shard,
+        )
+    except OSError as exc:
+        raise ConfigError(f"subsample failed: {exc}") from exc
+    print(json.dumps(result, ensure_ascii=False, sort_keys=True))
+    return 0
+
+
+def cmd_whitelist_artstation(args: argparse.Namespace) -> int:
+    from .whitelist import build_artstation_whitelist
+
+    _require_rank_zero("whitelist preparation")
+    result = build_artstation_whitelist(
+        args.projects,
+        args.output,
+        dataset=args.dataset,
+        before=args.before,
+        export_ids=args.export_ids,
+        overwrite=args.overwrite,
+    )
+    print(json.dumps(result, ensure_ascii=False, sort_keys=True))
+    return 0
+
+
+def cmd_whitelist_danbooru(args: argparse.Namespace) -> int:
+    from .whitelist import build_danbooru_whitelist
+
+    _require_rank_zero("whitelist preparation")
+    result = build_danbooru_whitelist(
+        args.ids, args.output, dataset=args.dataset, overwrite=args.overwrite,
+    )
+    print(json.dumps(result, ensure_ascii=False, sort_keys=True))
     return 0
 
 
@@ -239,6 +322,34 @@ def build_parser() -> argparse.ArgumentParser:
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
+    whitelist_p = sub.add_parser("whitelist", help="Prepare a portable image-ID whitelist.")
+    whitelist_sub = whitelist_p.add_subparsers(dest="source", required=True)
+    artstation_p = whitelist_sub.add_parser(
+        "artstation", help="Select ArtStation image IDs using project publication dates."
+    )
+    artstation_p.add_argument(
+        "--projects", type=Path, action="append", required=True,
+        help="Project JSON array or ZIP containing it; repeat for multiple metadata files.",
+    )
+    artstation_p.add_argument("--dataset", required=True, help="Exact TOML dataset name.")
+    artstation_p.add_argument("--before", default="2022-10-21T00:00:00Z")
+    artstation_p.add_argument("--output", type=Path, required=True)
+    artstation_p.add_argument("--export-ids", type=Path)
+    artstation_p.add_argument("--overwrite", action="store_true")
+    artstation_p.set_defaults(func=cmd_whitelist_artstation)
+
+    danbooru_p = whitelist_sub.add_parser(
+        "danbooru", help="Import allowed Danbooru post IDs exported by SQL."
+    )
+    danbooru_p.add_argument(
+        "--ids", type=Path, required=True,
+        help="One-column CSV (optional id header) or text with one allowed post ID per line.",
+    )
+    danbooru_p.add_argument("--dataset", required=True, help="Exact TOML dataset name.")
+    danbooru_p.add_argument("--output", type=Path, required=True)
+    danbooru_p.add_argument("--overwrite", action="store_true")
+    danbooru_p.set_defaults(func=cmd_whitelist_danbooru)
+
     run_p = sub.add_parser("run", help="Run all pipeline stages in order (with barriers).")
     _add_common(run_p)
     run_p.set_defaults(func=cmd_run)
@@ -263,6 +374,22 @@ def build_parser() -> argparse.ArgumentParser:
         "--dry-run", action="store_true", help="Print inventory; do not migrate."
     )
     storage_p.set_defaults(func=cmd_storage)
+
+    sample_p = sub.add_parser(
+        "subsample", help="Export a proportional stratified sample of downloaded images."
+    )
+    sample_p.add_argument("--config", required=True, help="Path to TOML config.")
+    sample_p.add_argument("--count", type=int, required=True, help="Exact total number of images.")
+    sample_p.add_argument("--output", type=Path, required=True, help="New or empty destination.")
+    sample_p.add_argument("--seed", type=int, default=42, help="Random sampling seed (default: 42).")
+    sample_p.add_argument(
+        "--target-shard-bytes", type=int, help="Override storage.target_shard_bytes for this export."
+    )
+    sample_p.add_argument(
+        "--max-samples-per-shard", type=int,
+        help="Override storage.max_samples_per_shard for this export.",
+    )
+    sample_p.set_defaults(func=cmd_subsample)
 
     vp = sub.add_parser("viz-prepare", help="Sample embeddings and project to 2D for the viewer.")
     vp.add_argument("--config", default=None)

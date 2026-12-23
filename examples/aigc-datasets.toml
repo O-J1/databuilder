@@ -440,9 +440,9 @@ label = "real"
 generator = "column:source_dataset"
 columns = { image = "image" }
 
-# shimei123/Genimage has no model-card body, but mirrors the official GenImage
-# archive layout: each generator has train/val `ai` and `nature` folders. Keep
-# the archives as disjoint logical datasets so generator provenance survives.
+# GenImage archives can use `ai`/`nature` or `1_fake`/`0_real` label folders
+# (downloaded ADM paths include ADM/ADM/0_real). Map both layouts explicitly.
+# Keep disjoint archive entries so generator provenance survives.
 [[datasets]]
 name = "genimage-adm"
 repo_id = "shimei123/Genimage"
@@ -451,7 +451,7 @@ format = "zip"
 allow_patterns = ["ADM.zip"]
 label = "folder"
 generator = "adm"
-label_map = { ai = "fake", nature = "real" }
+label_map = { ai = "fake", nature = "real", "0_real" = "real", "1_fake" = "fake" }
 
 [[datasets]]
 name = "genimage-biggan"
@@ -461,7 +461,7 @@ format = "zip"
 allow_patterns = ["BigGAN.zip"]
 label = "folder"
 generator = "biggan"
-label_map = { ai = "fake", nature = "real" }
+label_map = { ai = "fake", nature = "real", "0_real" = "real", "1_fake" = "fake" }
 
 [[datasets]]
 name = "genimage-midjourney-full"
@@ -471,7 +471,7 @@ format = "zip"
 allow_patterns = ["Midjourney.zip"]
 label = "folder"
 generator = "midjourney"
-label_map = { ai = "fake", nature = "real" }
+label_map = { ai = "fake", nature = "real", "0_real" = "real", "1_fake" = "fake" }
 
 [[datasets]]
 name = "genimage-sd-v1-4"
@@ -481,7 +481,7 @@ format = "zip"
 allow_patterns = ["SD_v14.zip"]
 label = "folder"
 generator = "stable-diffusion-v1.4"
-label_map = { ai = "fake", nature = "real" }
+label_map = { ai = "fake", nature = "real", "0_real" = "real", "1_fake" = "fake" }
 
 [[datasets]]
 name = "genimage-sd-v1-5"
@@ -491,7 +491,7 @@ format = "zip"
 allow_patterns = ["SD_v15.zip"]
 label = "folder"
 generator = "stable-diffusion-v1.5"
-label_map = { ai = "fake", nature = "real" }
+label_map = { ai = "fake", nature = "real", "0_real" = "real", "1_fake" = "fake" }
 
 [[datasets]]
 name = "genimage-vqdm"
@@ -501,7 +501,7 @@ format = "zip"
 allow_patterns = ["VQDM.zip"]
 label = "folder"
 generator = "vqdm"
-label_map = { ai = "fake", nature = "real" }
+label_map = { ai = "fake", nature = "real", "0_real" = "real", "1_fake" = "fake" }
 
 [[datasets]]
 name = "genimage-glide"
@@ -511,7 +511,7 @@ format = "zip"
 allow_patterns = ["glide.zip"]
 label = "folder"
 generator = "glide"
-label_map = { ai = "fake", nature = "real" }
+label_map = { ai = "fake", nature = "real", "0_real" = "real", "1_fake" = "fake" }
 
 [[datasets]]
 name = "genimage-wukong"
@@ -521,7 +521,7 @@ format = "zip"
 allow_patterns = ["wukong.zip"]
 label = "folder"
 generator = "wukong"
-label_map = { ai = "fake", nature = "real" }
+label_map = { ai = "fake", nature = "real", "0_real" = "real", "1_fake" = "fake" }
 
 [[datasets]]
 name = "so-fake-set"
@@ -570,3 +570,19 @@ generator = "column:generator"
 columns = { image = "image" }
 label_map = { "0" = "real", "1" = "fake", "2" = "fake", real = "real", tampered = "fake", full_synthetic = "fake" }
 assign_split = "test"
+
+# ArtStation images and indexes are downloaded from Hugging Face on the remote
+# machine. Copy the prepared SQLite whitelist into whitelists/ beside this TOML.
+# The deployment config is aigc-datasets.prod.toml (see README).
+[[datasets]]
+name = "artstation-pre20221021"
+repo_id = "picollect/a"
+revision = "61684a53f3e2278b16d808115a4ade8ea52ea838"
+format = "tar"
+label = "real"
+generator = "artstation"
+
+[datasets.whitelist]
+path = "whitelists/artstation-pre20221021.sqlite"
+index_glob = "index/*.json"
+archive_template = "images/{stem}.tar"

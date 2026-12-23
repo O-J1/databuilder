@@ -101,6 +101,7 @@ def test_materialize_local_parquet_with_layout_marker(tmp_path, make_ctx):
     ds = DatasetConfig(name="localpq", path=str(source), format="parquet", label="auto")
     ctx = make_ctx(datasets=(ds,))
     download.run(ctx)
+    download.materialize_downloads(ctx)
 
     target = ctx.data_dir / "localpq"
     rows = _wds_rows(target)
@@ -142,6 +143,7 @@ def test_null_dynamic_generator_materializes_as_unknown(tmp_path, make_ctx):
     )
     ctx = make_ctx(datasets=(ds,))
     download.run(ctx)
+    download.materialize_downloads(ctx)
 
     target = ctx.data_dir / "nullable-generator"
     written = [row["path"].partition("/")[2] for row in _wds_rows(target)]
@@ -175,6 +177,7 @@ def test_materialize_parquet_excludes_configured_rows_case_insensitively(
     )
     ctx = make_ctx(datasets=(ds,))
     download.run(ctx)
+    download.materialize_downloads(ctx)
 
     target = ctx.data_dir / "excluded-models"
     written = [row["path"].partition("/")[2] for row in _wds_rows(target)]
@@ -183,7 +186,7 @@ def test_materialize_parquet_excludes_configured_rows_case_insensitively(
     assert marker["filtered"] == 2
 
 
-def test_snapshot_download_is_rank0_single_worker_and_uses_ephemeral_staging(
+def test_snapshot_download_is_rank0_and_retains_staging_until_preparation(
     tmp_path, make_ctx, monkeypatch
 ):
     calls = []
@@ -227,6 +230,12 @@ def test_snapshot_download_is_rank0_single_worker_and_uses_ephemeral_staging(
     assert os.environ["HF_XET_CACHE"] == str(tmp_path / "staging" / ".hf_xet")
     assert "HF_XET_NUM_CONCURRENT_RANGE_GETS" not in os.environ
     assert "HF_XET_HIGH_PERFORMANCE" not in os.environ
+    assert Path(call["local_dir"]).is_dir()
+    assert (tmp_path / "staging" / ".hf_xet").is_dir()
+    assert (ctx.data_dir / ds.name / download.SOURCE_READY).is_file()
+    assert not (ctx.data_dir / ds.name / MATERIALIZED_MARKER).exists()
+
+    download.materialize_downloads(ctx)
     assert (ctx.data_dir / ds.name / MATERIALIZED_MARKER).exists()
     marker = json.loads((ctx.data_dir / ds.name / MATERIALIZED_MARKER).read_text())
     assert marker["storage"] == "raw_tar"
@@ -271,6 +280,7 @@ def test_materialize_multiple_image_columns_with_generators(tmp_path, make_ctx):
     )
     ctx = make_ctx(datasets=(ds,))
     download.run(ctx)
+    download.materialize_downloads(ctx)
     target = ctx.data_dir / "pairs"
     written = sorted(row["path"].partition("/")[2] for row in _wds_rows(target))
     assert written == [
@@ -298,6 +308,7 @@ def test_materialize_arrow_stream(tmp_path, make_ctx):
     )
     ctx = make_ctx(datasets=(ds,))
     download.run(ctx)
+    download.materialize_downloads(ctx)
     assert len(_wds_rows(ctx.data_dir / "arrow-images")) == 1
 
 
@@ -328,6 +339,7 @@ def test_multipart_zip_extracts_only_selected_output(tmp_path, make_ctx):
     )
     ctx = make_ctx(datasets=(ds,))
     download.run(ctx)
+    download.materialize_downloads(ctx)
     target = ctx.data_dir / "multipart"
     assert [row["path"] for row in _wds_rows(target)] == ["multipart/outputs/fake.png"]
 
@@ -356,6 +368,7 @@ def test_multipart_tar_reads_members_across_chunk_boundaries(tmp_path, make_ctx)
     )
     ctx = make_ctx(datasets=(ds,))
     download.run(ctx)
+    download.materialize_downloads(ctx)
 
     target = ctx.data_dir / "multipart-tar"
     assert sorted(Path(row["path"]).name for row in _wds_rows(target)) == [
@@ -407,6 +420,7 @@ def test_bucket_paths_sidecars_and_compaction_roundtrip(tmp_path, make_ctx, fmt)
     )
     ctx = make_ctx(datasets=(ds,))
     download.run(ctx)
+    download.materialize_downloads(ctx)
     roots = dataset_roots(ctx.cfg)
     target = ctx.data_dir / ds.name
     rows = list(iter_dataset_records(ctx.cfg, ds))
@@ -450,6 +464,7 @@ def test_duplicate_tar_image_names_fail_without_complete_marker(tmp_path, make_c
             archive.addfile(member, io.BytesIO(payload))
     ds = DatasetConfig(name="duplicate", path=str(source), format="tar", label="real")
     ctx = make_ctx(datasets=(ds,))
+    download.run(ctx)
     with pytest.raises(ConfigError, match="duplicate image member"):
-        download.run(ctx)
+        download.materialize_downloads(ctx)
     assert not (ctx.data_dir / ds.name / MATERIALIZED_MARKER).exists()

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
@@ -8,6 +9,7 @@ from pathlib import Path
 from ..config import Config, ConfigError, DatasetConfig
 from ..utils import IMAGE_SUFFIXES
 from ..wds import MATERIALIZED_MARKER, is_webdataset, iter_index
+from ..whitelist_pool import WhitelistPool
 
 # Materialized layout under runtime.data_dir (in-place local datasets keep their
 # own structure under ds.path):
@@ -15,7 +17,7 @@ from ..wds import MATERIALIZED_MARKER, is_webdataset, iter_index
 #   <dataset name>/<generator>/...                   generator from column or 'folder'
 #   <dataset name>/<label>/<generator>/...           label AND generator from columns
 # resolve_meta() decodes label/generator back out of the relative path, so no
-# per-image metadata joins are needed downstream. When the download stage
+# per-image metadata joins are needed downstream. When stage-two preparation
 # automatches columns, the resulting layout is recorded in .materialized.json
 # and read back through load_layout().
 
@@ -123,8 +125,15 @@ def resolve_meta(
     idx = 0
     if uses_folder_labels(ds):
         label = "unknown"
+        # Explicit class folders take precedence over incidental aliases such
+        # as the subject category Human in Human/1_fake/<model>/image.jpg.
+        explicit = next(
+            (ds.label_map[segment.strip().lower()] for segment in dirs
+             if segment.strip().lower() in ds.label_map),
+            None,
+        )
         for segment in dirs:
-            mapped = label_from_value(ds, segment)
+            mapped = explicit or label_from_value(ds, segment)
             if mapped:
                 label = mapped
                 break
@@ -188,8 +197,31 @@ def validate_local_datasets(cfg: Config) -> None:
                 )
 
 
-def iter_dataset_images(root: Path, ds: DatasetConfig) -> Iterator[Path]:
+def iter_dataset_images(root: Path, ds: DatasetConfig, *, workers: int = 1) -> Iterator[Path]:
     if not root.exists():
+        return
+    if ds.whitelist:
+        # Sort one directory at a time instead of retaining an entire source tree.
+        # Reject names before stat/header/payload reads on the individual file.
+        def failed_listing(error: OSError) -> None:
+            raise ConfigError(
+                f"dataset {ds.name!r}: cannot enumerate image source {root}: {error}"
+            ) from error
+
+        def candidates() -> Iterator[str]:
+            for directory, dirs, filenames in os.walk(root, onerror=failed_listing):
+                dirs.sort()
+                for name in sorted(filenames):
+                    if Path(name).suffix.lower() not in IMAGE_SUFFIXES:
+                        continue
+                    yield str(Path(directory) / name)
+
+        with WhitelistPool(ds, workers) as pool:
+            for name, allowed in pool.filter_names(candidates()):
+                if allowed:
+                    path = Path(name)
+                    if path.is_file():
+                        yield path
         return
     for path in sorted(root.rglob("*")):
         if path.is_file() and path.suffix.lower() in IMAGE_SUFFIXES:

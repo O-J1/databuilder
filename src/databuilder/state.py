@@ -105,20 +105,67 @@ class RunContext:
                 announced = True
             time.sleep(poll)
 
-    def ensure_run_meta(self) -> None:
-        """Pin world_size for this work_dir so sharding stays consistent across stages."""
+    def validate_run_selections(
+        self, selection_identities: dict, *, require_existing: bool = False
+    ) -> dict | None:
+        """Reject reused stage state belonging to a different whitelist selection."""
         meta_path = self.work_dir / "state" / "run.json"
-        meta_path.parent.mkdir(parents=True, exist_ok=True)
         if meta_path.exists():
-            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            try:
+                meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError) as exc:
+                raise ConfigError(f"Cannot read run metadata: {meta_path}") from exc
+            if not isinstance(meta, dict):
+                raise ConfigError(f"Invalid run metadata: {meta_path}")
+            if meta.get("selections", {}) != selection_identities:
+                raise ConfigError(
+                    "Whitelist or sampling selection differs from this work_dir's pinned selection. "
+                    "Use a fresh work_dir and fresh dataset output for a changed selection."
+                )
+            return meta
+        if require_existing:
+            raise ConfigError(
+                f"Run metadata is missing at {meta_path}; rank 0 must initialize the run "
+                "before any stage can reuse completed state."
+            )
+        if selection_identities and (
+            any((self.work_dir / "state").glob("*/*.SUCCESS"))
+            or any(path.is_file() for path in (self.work_dir / "artifacts").rglob("*"))
+        ):
+            raise ConfigError(
+                "Existing work state has no whitelist selection provenance or sampling policy. "
+                "Use a fresh work_dir."
+            )
+        return None
+
+    def ensure_run_meta(
+        self, selection_identities: dict | None = None, *, require_existing: bool = False
+    ) -> None:
+        """Pin topology and whitelist policy before SUCCESS markers can be reused."""
+        if selection_identities is None:
+            from .selection_state import selection_signature
+            from .whitelist import run_selection_identities
+
+            identities = run_selection_identities(self.cfg, verify=self.rank == 0)
+            selection_identities = {
+                ds.name: selection_signature(ds, identities.get(ds.name))
+                for ds in self.cfg.datasets if ds.name in identities or ds.webp_sampling is not None
+            }
+        meta = self.validate_run_selections(
+            selection_identities, require_existing=require_existing
+        )
+        if meta is not None:
             if meta.get("world_size") != self.world_size:
                 raise ConfigError(
                     f"work_dir was initialised with world_size={meta.get('world_size')}, "
                     f"got {self.world_size}. Use a fresh work_dir to change world size."
                 )
         elif self.rank == 0:
-            meta_path.write_text(
-                json.dumps({"world_size": self.world_size}), encoding="utf-8"
+            from .wds import atomic_json
+
+            atomic_json(
+                self.work_dir / "state" / "run.json",
+                {"world_size": self.world_size, "selections": selection_identities},
             )
 
     def remove_file(self, path: Path) -> bool:

@@ -238,26 +238,30 @@ def test_aigc_production_config_is_pinned_and_snapshot_only():
     assert cfg.storage.target_shard_bytes == 3_000_000_000
     assert cfg.storage.max_samples_per_shard == 100_000
     assert cfg.storage.compact_after_manifest is True
-    assert len(cfg.datasets) == 51
-    assert len({ds.repo_id for ds in cfg.datasets}) == 40
+    assert len(cfg.datasets) == 52
+    assert len({ds.repo_id for ds in cfg.datasets}) == 41
     assert all(ds.revision for ds in cfg.datasets)
     raw = {ds.name for ds in cfg.datasets if ds.download_only}
     assert raw == {"anycrap", "seaart-hq"}
     assert all(ds.format == "raw" for ds in cfg.datasets if ds.download_only)
     assert not any(image.kind == "url" for ds in cfg.datasets for image in ds.images)
 
+    artstation = next(ds for ds in cfg.datasets if ds.name == "artstation-pre20221021")
+    assert artstation.repo_id == "picollect/a"
+    assert artstation.revision == "61684a53f3e2278b16d808115a4ade8ea52ea838"
+    assert artstation.format == "tar"
+    assert artstation.label == "real"
+    assert artstation.generator == "artstation"
+    assert artstation.whitelist.index_glob == "index/*.json"
+    assert artstation.whitelist.archive_template == "images/{stem}.tar"
+    assert Path(artstation.whitelist.path) == path.parent / "whitelists" / (
+        "artstation-pre20221021.sqlite"
+    )
+
     sdaie = [ds for ds in cfg.datasets if ds.repo_id == "ThaneJoss/SDAIE"]
     assert len(sdaie) == 4
     patterns = [pattern for ds in sdaie for pattern in ds.allow_patterns]
     assert len(patterns) == len(set(patterns))
-
-    genimage = [ds for ds in cfg.datasets if ds.repo_id == "shimei123/Genimage"]
-    assert len(genimage) == 8
-    assert {pattern for ds in genimage for pattern in ds.allow_patterns} == {
-        "ADM.zip", "BigGAN.zip", "Midjourney.zip", "SD_v14.zip",
-        "SD_v15.zip", "VQDM.zip", "glide.zip", "wukong.zip",
-    }
-    assert all(ds.label_map == {"ai": "fake", "nature": "real"} for ds in genimage)
 
     so_fake = next(ds for ds in cfg.datasets if ds.name == "so-fake-set")
     assert so_fake.label_map == {
@@ -289,3 +293,24 @@ def test_aigc_production_config_is_pinned_and_snapshot_only():
     assert ideogram.format == "multipart_tar"
     midjourney = next(ds for ds in cfg.datasets if ds.name == "midjourney-v6-520k-raw")
     assert midjourney.format == "multipart_tar"
+
+
+@pytest.mark.parametrize("filename", ["examples/aigc-datasets.toml", "aigc-datasets.prod.toml"])
+def test_aigc_genimage_configs_support_both_folder_layouts(filename):
+    path = Path(__file__).resolve().parents[1] / filename
+    if filename == "aigc-datasets.prod.toml" and not path.exists():
+        pytest.skip("Local deployment config is not present")
+    cfg = load_config(path)
+    genimage = [ds for ds in cfg.datasets if ds.repo_id == "shimei123/Genimage"]
+    assert len(genimage) == 8
+    assert {pattern for ds in genimage for pattern in ds.allow_patterns} == {
+        "ADM.zip", "BigGAN.zip", "Midjourney.zip", "SD_v14.zip",
+        "SD_v15.zip", "VQDM.zip", "glide.zip", "wukong.zip",
+    }
+    assert all(ds.label == "folder" for ds in genimage)
+    assert all(
+        ds.label_map == {
+            "ai": "fake", "nature": "real", "0_real": "real", "1_fake": "fake"
+        }
+        for ds in genimage
+    )

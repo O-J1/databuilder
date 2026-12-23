@@ -15,8 +15,8 @@ pip install -e "./databuilder[viz]"    # + FastAPI/uvicorn/umap for the viewer
 
 | # | Stage        | Scope     | What it does |
 |---|--------------|-----------|--------------|
-| 1 | `download`   | rank 0    | one-worker HF/Xet snapshot, streamed into canonical WebDataset shards |
-| 2 | `headerscan` | per node  | reject: longest side < min, broken headers, aspect beyond 9:23 / 23:9 |
+| 1 | `download`   | rank 0    | acquire configured source files with `download.max_workers`; preserve snapshots for stage 2 |
+| 2 | `headerscan` | rank 0, then per node | prepare canonical shards with parallel whitelist filtering, then reject small/broken headers and extreme aspect ratios |
 | 3 | `fingerprint`| per node* | one decode: Laplacian filter + xxh3 + phash (12x12) + colorhash |
 | 4 | `dedup`      | rank 0    | global exact + near-duplicate selection (keep highest res, then largest file) |
 | 5 | `embed`      | per node* | DINOv3 embeddings -> parquet shards (fp16) per GPU |
@@ -34,11 +34,58 @@ databuilder run --config build.toml             # real run
 databuilder stage headerscan --config build.toml --wait   # one stage
 ```
 
+## Subsample downloaded images
+
+Export an exact number of images from the sources already downloaded for a config:
+
+```bash
+databuilder subsample --config aigc-datasets.prod.toml --count 100000 --output /path/to/subsample --seed 42
+```
+
+Sampling is proportional to each `(dataset, label, generator)` group's eligible
+record count. Integer quotas use largest remainder rounding, then records are
+chosen uniformly without replacement within each group. Small groups can receive
+zero records. The same seed and unchanged sources reproduce the selection.
+Each selected image column counts as one record in multi-image tables.
+
+The command reads existing canonical shards, legacy images, or downloaded raw
+snapshots, including sources acquired by the `download` stage before `headerscan`.
+For raw sources it applies the configured label mappings, row filters/exclusions, whitelists,
+multipart output selection, and WebP retention rules. `download_only` metadata
+entries are skipped. Canonical shards use prepared records. Their folder-based
+labels are recalculated from the original logical paths using the current TOML
+mappings, allowing old `unknown` labels to be recovered without rebuilding shards.
+Stored labels are used when folder rules cannot resolve a label and for datasets
+with other label modes. Missing image datasets, unresolved labels, and requests
+larger than the eligible population fail explicitly. Sources and pipeline state
+are left unchanged; no downloads or other pipeline stages run.
+
+The new or empty destination must be outside the source and configured pipeline
+directories. A nonexistent configured work directory beneath the destination is
+allowed; subsampling does not read or create `runtime.work_dir`. If that child
+already exists, choose a new destination, such as a sibling `subsample` directory,
+to keep the existing files intact.
+It contains `shards/subsample-*.tar`, `index.parquet`, `dataset.json`, and
+`sample.json` with population and selected counts for every group. Each sample
+has its original encoded image and a JSON sidecar with `label` (`real`/`fake`),
+`label_id` (`0`/`1`), original `dataset`, `generator`, `path`, and source provenance.
+Original source splits are retained; configured `assign_split` overrides are
+recorded in `source_metadata.assign_split`.
+
+Shard limits default to `[storage]`; override them with `--target-shard-bytes`
+and `--max-samples-per-shard`. Run as one process. The command makes two passes
+with bounded sampling memory: canonical indexes avoid reading unselected image
+payloads, while raw snapshots are parsed twice. Sampling uses all eligible records
+currently present, without headerscan, deduplication, or manifest balancing.
+Keep sources unchanged during the export. The destination is published only
+after the requested sample is complete.
+
 ## Multi-node (shared filesystem)
 
-`work_dir` and `data_dir` must be on the shared FS. World size is pinned per
-work_dir; barriers are `_SUCCESS` marker files — no scheduler integration is
-required, but SLURM is detected automatically (below).
+The config, `work_dir`, `data_dir`, and any configured SQLite whitelist must be
+readable from every node on the shared FS. World size and whitelist selection
+are pinned per work directory; barriers are `_SUCCESS` marker files. SLURM is
+detected automatically (below).
 
 Rank and world size are resolved with this precedence (first hit wins):
 
@@ -51,6 +98,30 @@ The log states which source was used. Rank 0 runs download and the global
 stages (dedup, cluster, manifest); other ranks never contact Hugging Face and
 wait at the download barrier before starting their sharded work.
 Re-running skips completed stages.
+Whitelist metadata and pinned selection are checked before those skips. Rank
+0 verifies the full whitelist artifact before acquisition. Stage 1 downloads
+source files without filtering images or writing canonical shards. At the start
+of stage 2, rank 0 prepares those shards using `runtime.num_workers` whitelist
+worker processes; other ranks wait at a preparation barrier before scanning.
+Each filtering worker reuses its own read-only SQLite connection. Archive copying
+and canonical shard writing still have a single owner, so the worker count is
+not a multiplier for the entire preparation pass. Compressed or streaming TAR
+member filtering remains sequential to avoid repeated decompression.
+
+To restart `picollect/a` from a fresh download, stop the old job and remove both
+the canonical `data/artstation-pre20221021` directory and its staged snapshot.
+For the current production configuration, those directories are:
+
+```text
+/e/data1/mmlaion/playground/ogburn1/aigc/data/artstation-pre20221021
+/e/data1/mmlaion/playground/ogburn1/aigc/.databuilder/ogburn1/download/.hf_snapshots/artstation-pre20221021
+```
+
+Keep `whitelists/artstation-pre20221021.sqlite`. Use a fresh `runtime.work_dir`
+in the rerun configuration so existing stage SUCCESS markers cannot skip the
+download or preparation. Other completed datasets under the same `data_dir`
+are reused. Stage 1 acquires all configured ArtStation archives; stage 2 applies
+the unchanged whitelist. Hugging Face/Xet may still reuse its own cached chunks.
 
 ### Manual launch (no scheduler)
 
@@ -107,9 +178,9 @@ python benchmarks/benchmark_engines.py
 The local dataset path configured in `examples/smoke.toml` must exist, the
 benchmark output directory must be writable, and the Hugging Face datasets and
 DINOv3 model must be accessible (and authenticated if required) on the first
-invocation. Setup is deliberately outside the timed interval: the script runs
-the normal download stage against the smoke config's own work/data
-directories (already-materialized data is reused, never re-downloaded),
+invocation. Setup is deliberately outside the timed interval: the script acquires
+and prepares sources against the smoke config's own work/data directories
+(already-materialized data is reused, never re-downloaded),
 samples exactly 125 images from each source with seed 42, copies that fixed
 500-image corpus, and caches the model files. Later invocations reuse and
 hash-validate the corpus; pass `--rebuild-corpus` to sample it again.
@@ -158,15 +229,18 @@ session; nothing is exposed to the internet and no firewall changes are made.
 
 See [examples/build.example.toml](examples/build.example.toml). Key sections:
 
-- `[runtime]` - `work_dir`, `data_dir`, `num_workers`, `world_size`/`rank`
+- `[runtime]` - `work_dir`, `data_dir`, `num_workers`, `world_size`/`rank`.
+  `num_workers` controls stage-2 whitelist filtering processes as well as the
+  subsequent CPU scan workers.
 - `[download]` - Hugging Face `snapshot_download` concurrency and ephemeral
   staging. `max_workers = 1` means one dataset-file transfer at a time on rank
   0; all other ranks wait and never contact Hugging Face. `staging_dir` can be
   placed on a filesystem with enough temporary capacity. Xet owns transfer
   resume and all transfer tuning remains at the user/Hugging Face defaults;
-  databuilder only points `HF_XET_CACHE` at staging. Successful conversion
-  removes snapshots and Xet cache unless `retain_snapshots` or
-  `retain_xet_cache` is explicitly enabled.
+  databuilder only points `HF_XET_CACHE` at staging. Stage 1 always preserves
+  acquired files. Successful stage-2 preparation removes snapshots and Xet cache
+  unless `retain_snapshots` or `retain_xet_cache` is explicitly enabled. Allow
+  enough staging space for all configured sources before preparation begins.
 - `[storage]` - canonical `webdataset` output. The default limits—3,000,000,000
   bytes or 100,000 samples per shard—match WebDataset's performance-oriented
   `ShardWriter` defaults. `compact_after_manifest = true` rewrites shards to
@@ -184,29 +258,47 @@ See [examples/build.example.toml](examples/build.example.toml). Key sections:
 - `[balance]` - `max_per_generator`, `per_generator_cluster_cap`, `max_label_ratio`
   (trim the majority label to <= minority x ratio, round-robin across generators;
   0 disables), `val_fraction`, `emit_csv`
-- `[[datasets]]` - one per source. HF: `repo_id`; local: `path` (+ explicit `format`).
+- `[[datasets]]` - one per source. HF repo: `repo_id`; HF Storage Bucket:
+  `bucket` (`hf://buckets/<namespace>/<bucket>[/<prefix>]`, pull-only, no
+  `revision` or `whitelist`); local: `path` (+ explicit `format`).
+  Publisher downloads use `[[datasets.files]]` entries with `url`, `filename`,
+  optional `checksum` (`md5:<hex>` or `sha256:<hex>`), and optional byte `size`.
+  For publisher CSV lists, `[datasets.file_list]` accepts the CSV `url`, the
+  URL-bearing `column`, and an optional CSV `checksum`.
+  Choose exactly one source type. Rank 0 streams publisher files into staging,
+  resumes interrupted HTTP transfers when possible, and verifies supplied
+  checksums before materialization. Offline migration never downloads files.
   `label` = `real`/`fake` (static), `folder` (infer from path segments), `auto`
   (automatch a column / folder inference), or `column:<c>`. `generator` = static
   name, `folder`, or `column:<c>`. `[datasets.columns]` maps roles explicitly
   (`image`, `label`, `generator`, `split`); automatch covers common names and
   hard-errors listing the schema when a required role cannot be matched.
   `[datasets.label_map]` maps custom folder names / column values to real/fake.
+  ZIP sources can join CSV ground truth with `[datasets.archive_labels]`
+  (`path`, `filename_column`, `label_column`) and `label = "auto"`; the join
+  requires exactly one known label for every image and rejects unmatched rows.
   `row_filter = { column = value }` keeps matching rows; `row_exclude =
   { column = [values] }` drops listed values before image decoding (string
   comparisons are case-insensitive).
+  `[datasets.whitelist]` selects numeric image IDs using a prepared SQLite
+  artifact. Its `path` is relative to the TOML file; it supports tar/WebDataset
+  and local imagefolder sources. See the ArtStation and Danbooru workflows below.
+  `[datasets.webp_sampling]` samples only lossy WebP within that dataset, while
+  retaining PNG, lossless WebP, and other image formats (see below).
   `images = [{ column = "image1", generator_column = "model1" }, ...]` maps
   tables with multiple image fields. Supported materializers are parquet,
   Arrow, JSONL with local image paths, zip, tar/WebDataset, concatenated
   `multipart_tar` chunks, split zip, imagefolder, and `raw`. External image
-  URLs are never fetched individually.
-  `download_only = true` with `format = "raw"` stores the selected repository
-  files in a tar but excludes it from headerscan and every downstream stage.
+  URLs found inside table rows are never fetched individually.
+  `download_only = true` with `format = "raw"` acquires the selected repository
+  files in stage 1 and packs them into a tar during stage-2 preparation. These
+  sources are excluded from image scanning and every downstream stage.
   `source_split` picks
   the HF split to download; `assign_split = "test"` forces
   the whole dataset into one output split (forced val/test bypass balancing
   caps and cluster pruning).
 
-The requested 40-repository corpus is ready in
+The curated 41-repository corpus is configured in
 [`examples/aigc-datasets.toml`](examples/aigc-datasets.toml). It pins every
 revision, writes only canonical tar/WebDataset output below
 `/p/data1/datasets/mmlaion/aigc/data`, selects generated outputs (not source
@@ -214,6 +306,279 @@ references) from UniPic, and preserves URL-only repositories as raw tar
 archives. Its snapshot/Xet staging is configured separately and is removed
 after successful conversion. The card/schema audit and real/fake decisions are recorded in
 [`docs/aigc-dataset-labels.md`](docs/aigc-dataset-labels.md).
+
+`aigc-datasets.prod.toml` also includes seven evaluation image sources forced
+to the test split. Their formats, real/fake labels, and remote download setup
+are documented in [docs/evaluation-datasets.md](docs/evaluation-datasets.md).
+
+### Hugging Face Storage Buckets
+
+[Hugging Face Storage Buckets](https://huggingface.co/docs/hub/en/storage-buckets)
+are non-versioned, mutable Xet object stores (`hf://buckets/...`). `databuilder`
+supports pull-only ingestion via `bucket` (see the `bucket-example` placeholder
+in [`examples/build.example.toml`](examples/build.example.toml) and
+`aigc-datasets.prod.toml`).
+
+1. **Update `huggingface-hub` / `hf` CLI** on both the upload machine and the
+   remote build machine so `hf buckets` and `hf-xet` stay aligned:
+
+   ```bash
+   uv sync                                            # when deploying this repo
+   # or: pip install --upgrade "huggingface-hub>=1.33.0,<2"
+   ```
+
+2. **Copy or upload the dataset to a private bucket** with the `hf` CLI:
+
+   ```bash
+   hf auth login
+   hf buckets create my-private-bucket --private
+   hf buckets sync /path/to/dataset hf://buckets/<namespace>/my-private-bucket/my-dataset
+   ```
+
+3. **Add a `[[datasets]]` entry** to your config (keeping `runtime.data_dir`
+   the same to reuse already-materialized datasets):
+
+   ```toml
+   [[datasets]]
+   name = "bucket-example"
+   bucket = "hf://buckets/<namespace>/my-private-bucket/my-dataset"
+   format = "webdataset"                  # or tar, parquet, zip, imagefolder, auto, etc.
+   allow_patterns = ["*.tar", "**/*.tar"] # optional fnmatch inclusion filter
+   label = "fake"                         # or real, folder, auto, column:<name>
+   generator = "my-generator"
+   ```
+
+4. **Run with a fresh `runtime.work_dir`** so earlier `_SUCCESS` markers do not
+   skip the new source. Authenticate via `hf auth login` or `HF_TOKEN`; never
+   store credentials in TOML. `revision` and `whitelist` are not supported on
+   bucket sources.
+
+   ```bash
+   databuilder stage download --config build-with-bucket.toml --rank 0
+   databuilder run --config build-with-bucket.toml
+   ```
+
+### OJ-1 AIGC WebDataset and download stage
+
+The production `oj1-aigc` entry downloads `data/*.tar` from the gated
+[OJ-1/aigc repository](https://huggingface.co/datasets/OJ-1/aigc), pinned to
+`cd87b1f620ef51f33814991ba326d6c5d813d3df`. Authenticate on the destination
+machine using `hf auth login` with the approved account, or supply its
+`HF_TOKEN` through the environment. The downloader uses Hugging Face's
+existing authentication; credentials do not belong in the TOML.
+
+This source stores original encoded image bytes in `<key>.image` members
+and UTF-8 generator names in `<key>.generator`. The explicit WebDataset
+field mapping (`columns.image = "image"`, `generator = "column:generator"`)
+reads those fields together and preserves each image's generator, including
+`unknown`. All images have label `fake`. Other fields, including the original
+filename, prompt, metadata, and warnings, remain in companion metadata
+archives. WebDataset fields belonging to a sample must be contiguous; their
+order within that sample does not matter. Missing configured fields fail
+ingestion instead of silently discarding samples.
+
+To run only the download stage from the deployed repository:
+
+```bash
+databuilder stage download --config aigc-datasets.prod.toml --rank 0
+```
+
+This stage acquires source files and leaves them in staging. Filtering and
+canonical shard creation run at the beginning of stage 2 (`headerscan`) without
+network access. Both existing ArtStation and Danbooru whitelists are validated
+automatically from `whitelists/artstation-pre20221021.sqlite` and
+`whitelists/danbooru2026-filtered.sqlite`, relative to the TOML's directory.
+Deploy both SQLite files alongside the config; no whitelist CLI switches
+are needed. Missing or mismatched artifacts fail startup.
+
+If this work directory already records a completed download stage, the CLI
+will skip it. For a new preparation pass, use a separate config beside the
+original, with a fresh `runtime.work_dir` and the same `runtime.data_dir`:
+
+```bash
+sed 's|^work_dir = .*|work_dir = "/p/data1/datasets/mmlaion/ogburn1/aigc/data/.databuilder-download-oj1"|' \
+  aigc-datasets.prod.toml > aigc-datasets.download.toml
+databuilder stage download --config aigc-datasets.download.toml --rank 0 --world-size 1
+```
+
+Existing prepared datasets are reused. Keep this download config for
+interrupted-run retries; use the production config for the later full build,
+which prepares the acquired sources during stage 2.
+
+### Dataset-specific lossy WebP sampling
+
+The production `kblueleaf-aigc-sample` entry labels every image `fake` and applies:
+
+```toml
+[datasets.webp_sampling]
+lossy_keep_fraction = 0.05
+seed = 42
+```
+
+The [source repository](https://huggingface.co/datasets/KBlueLeaf/aigc-sample)
+is pinned to `508c1bfeaef3002f4769f7e96f9a1ea3535109f0`. Only its
+`nai/*/*.tar` image archives are downloaded; its metadata-only Parquet files
+are excluded. The repository is gated, so the remote Hugging Face account
+(via `HF_TOKEN` or saved login) needs approved access.
+
+This retains approximately 5% of **lossy WebP images**, not 5% of the entire
+dataset. All PNGs, lossless WebP, and other image formats pass this sampling
+step. Existing quality, deduplication, and balancing stages still apply later.
+Set the fraction to `0.0` to remove all lossy WebP, or `1.0` to retain them all;
+omitting the table leaves the dataset unaffected.
+
+Classification uses the actual [WebP container encoding](https://developers.google.com/speed/webp/docs/riff_container),
+including extended WebP with transparency and animation. An animation with any
+lossy frame is treated as lossy. Unclassifiable or malformed WebP containers are
+excluded and counted separately. Retained files are copied byte-for-byte; no
+decoding or reencoding is used for this filter. Lossless encoding describes the
+current file and cannot establish whether earlier processing was lossy.
+
+Selection hashes the dataset name, seed, and logical relative filename with
+SHA-256. It is independent of traversal order, machine paths, and SLURM rank;
+the fraction is a stable random sample rather than an exact quota. Rank 0
+applies it during stage-2 image materialization, before writing canonical shards, and
+workers use the shared prepared dataset. Source files still download in full.
+Sampling counts are logged and recorded under `webp_sampling.counts` in each
+dataset's `.materialized.json` for the materialization pass.
+
+The sampling policy and source are pinned in the dataset and run state.
+Changing the rate or seed, or adding/removing sampling, requires fresh output
+for that dataset and a fresh `work_dir`; existing completed or partial output
+is not silently reused with a different policy.
+
+### ArtStation publication-date whitelist
+
+The production configuration is `aigc-datasets.prod.toml`. Its ArtStation
+dataset downloads indexes and image archives from Hugging Face `picollect/a`
+on the remote machine, at commit `61684a53f3e2278b16d808115a4ade8ea52ea838`.
+`examples/aigc-datasets.toml` includes the same dataset as an example.
+Build the portable whitelist from local project metadata first. A project is
+eligible only when its `published_at` is
+strictly before `2022-10-21T00:00:00Z`; the entire 21 October date is excluded.
+The whitelist contains its image asset IDs. Missing or invalid dates are
+excluded, and a project may contribute several image assets.
+
+From the repository root in PowerShell:
+
+```powershell
+databuilder whitelist artstation `
+  --projects 'D:\artstation_private\art.projects.zip' `
+  --projects 'D:\artstation_private\art.new_p.zip' `
+  --dataset artstation-pre20221021 `
+  --before '2022-10-21T00:00:00Z' `
+  --output .manual/whitelists/artstation-pre20221021.sqlite `
+  --export-ids .manual/whitelists/artstation-pre20221021.txt
+```
+
+This streams project JSON from the metadata ZIPs and writes the SQLite artifact
+atomically. It does not open image TARs or image payloads. Repeated `--projects`
+arguments also accept uncompressed JSON arrays. The optional text export has
+one sorted image ID per line; the pipeline consumes the SQLite file. The
+artifact is bound to the exact `--dataset` name. Existing output is preserved
+unless `--overwrite` is explicitly supplied.
+
+Copy `aigc-datasets.prod.toml` and the completed SQLite file to shared storage
+on the remote machine, with this layout:
+
+```text
+deployment/
+  aigc-datasets.prod.toml
+  whitelists/
+    artstation-pre20221021.sqlite
+```
+
+The whitelist path is resolved relative to the TOML. The local metadata ZIPs
+are needed only to build the whitelist; their recorded paths are provenance
+and are never accessed during remote ingestion. The text export is optional
+and does not need to be deployed.
+
+Only the ArtStation dataset has this whitelist configured. Stage 1 fetches
+`index/*.json` and all configured `images/{stem}.tar` files from Hugging Face,
+without consulting the whitelist's image IDs. Stage 2 intersects the local
+indexes with allowed IDs in parallel and opens only archives containing eligible
+images. Member names are filtered in parallel before accepted image payloads
+are copied into canonical shards. Each source archive transfers in full, even
+if none of its images qualify.
+
+On the remote machine, run the production configuration:
+
+```bash
+databuilder run --config aigc-datasets.prod.toml
+```
+
+For a JSC SLURM job, keep the configuration, whitelist, `data_dir`, and
+`work_dir` on storage accessible to every node, and launch one process per node:
+
+```bash
+sbatch examples/slurm_build.sbatch aigc-datasets.prod.toml
+```
+
+Rank 0 downloads from Hugging Face in stage 1, then prepares the canonical
+dataset in stage 2 while other ranks wait at the respective barriers. Set
+`runtime.num_workers = 8` for eight whitelist filtering processes on rank 0;
+`download.max_workers = 8` independently allows eight concurrent source-file
+transfers. The SLURM script uses
+`srun --kill-on-bad-exit=1` so a failed process terminates the job.
+
+Treat the finalized SQLite file as immutable during a run. Changing its cutoff
+or allowed IDs, adding/removing the whitelist, or changing the pinned source
+selection requires fresh dataset output and a fresh `work_dir`; existing
+SUCCESS and dataset markers will reject the mismatch. Moving an identical
+artifact to another path preserves its identity. If downloading on one node
+before a multi-node build, use separate preparation and build work directories
+with the same `data_dir`, staging directory, dataset configuration, and whitelist.
+The later build reuses acquired sources or completed canonical shards while
+pinning its own world size. A download-only run leaves source-ready receipts
+beside each dataset; canonical completion is recorded separately after stage 2.
+
+### Danbooru SQL whitelist and Hugging Face source
+
+`aigc-datasets.prod.toml` downloads `nyanko-devs/danbooru2026` at revision
+`ebb02a630201c7b51487e45fb90b3fcf4cbedc20` into the dataset
+`danbooru2026-filtered`. Its images come from Hugging Face on the destination
+machine. Filtering uses a separate whitelist of Danbooru post IDs exported
+from your SQL query.
+
+Export one positive post ID per line, or a one-column CSV with an optional
+`id` header, then prepare the portable SQLite file:
+
+```powershell
+databuilder whitelist danbooru `
+  --ids danbooru-allowed-ids.csv `
+  --dataset danbooru2026-filtered `
+  --output whitelists/danbooru2026-filtered.sqlite
+```
+
+The importer deduplicates and validates IDs. The SQL export determines which
+posts qualify; importing an ID list cannot independently verify artist history,
+scores, or dates. Use the export from the agreed artist/AI-history/score filters.
+If you also want the optional post-date restriction, apply
+`p.created_at < TIMESTAMPTZ '2022-10-21 00:00:00+00'` before exporting IDs.
+
+Copy the completed SQLite file into `whitelists/` beside the deployed production
+TOML, alongside the separate ArtStation whitelist. Each file is bound to its
+own dataset name. Changing a whitelist requires fresh output and work state;
+the pipeline fails before downloading if a configured whitelist is missing.
+
+The [publisher's layout](https://huggingface.co/datasets/nyanko-devs/danbooru2026)
+assigns each post to `original/data-{post_id % 1000:04d}.tar`. The TOML records
+this as `id_modulus = 1000` and
+`archive_template = "original/data-{bucket:04d}.tar"`. Stage 1 downloads all
+available buckets matching the configured paths. Stage 2 selects local buckets
+containing allowed IDs, then checks numeric WebP filenames against the whitelist
+in parallel before reading their image payloads. There are no
+per-TAR JSON indexes to download for this source. The large metadata snapshots
+and repository banner are also excluded.
+
+Every configured TAR transfers in full. The whitelist reduces the materialized
+image collection in stage 2 without reducing stage-1 network transfer. IDs absent
+from this processed Hugging Face release simply contribute no image.
+
+The same stage split and shared, read-only whitelist work with the
+existing SLURM launch. The Danbooru source uses the normal train/validation/test
+assignment policy; it is separate from the seven explicitly held-out evaluation
+datasets.
 
 ### Canonical storage and offline migration
 

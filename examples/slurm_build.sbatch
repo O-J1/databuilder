@@ -10,12 +10,19 @@
 # Usage: sbatch examples/slurm_build.sbatch build.toml
 #
 # Requirements:
-#   - work_dir and data_dir in the config MUST be on a shared filesystem.
+#   - Config, work_dir, data_dir, and any SQLite whitelist MUST be readable
+#     from every node on a shared filesystem. Copy a finalized whitelist first.
 #   - Rank/world size are auto-detected from SLURM_PROCID / SLURM_NTASKS;
 #     no --rank/--world-size flags needed.
-#   - Rank 0 runs the global stages (dedup, cluster, manifest); other ranks
-#     wait at marker-file barriers and resume automatically. Re-submitting
-#     the job skips completed stages.
+#   - Rank 0 acquires source files in stage 1 and preserves them in staging.
+#     Stage 2 prepares canonical shards with runtime.num_workers whitelist
+#     processes before all ranks begin header scanning. Other ranks wait at
+#     the download and preparation barriers. Shard writing has one owner.
+#   - download.max_workers controls concurrent file transfers independently.
+#     Staging must fit all acquired sources until stage-2 preparation succeeds.
+#   - Rank 0 also runs global stages (dedup, cluster, manifest). Re-submitting
+#     resumes the same pinned selection.
+#   - A changed whitelist needs fresh dataset output and a fresh work_dir.
 
 set -euo pipefail
 CONFIG="${1:?usage: sbatch slurm_build.sbatch <build.toml>}"
@@ -23,7 +30,7 @@ CONFIG="${1:?usage: sbatch slurm_build.sbatch <build.toml>}"
 # activate your environment here, e.g.:
 # source /shared/venvs/databuilder/bin/activate
 
-srun databuilder run --config "$CONFIG"
+srun --kill-on-bad-exit=1 databuilder run --config "$CONFIG"
 
 # Afterwards, inspect clusters from your laptop (viewer binds 127.0.0.1 only):
 #   databuilder viz-prepare --config build.toml --sample 200000   # on one node

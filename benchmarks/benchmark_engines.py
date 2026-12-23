@@ -108,9 +108,8 @@ def _run_cli(*args: str, offline: bool = False) -> None:
 def _prepare_sources(config_path: Path, cfg: Config) -> None:
     """Materialize sources into the smoke config's own work/data dirs.
 
-    Runs the normal download stage against the unmodified config so a prior
-    smoke run's SUCCESS marker and per-dataset .materialized.json markers are
-    honoured: already-downloaded data is reused, never fetched again.
+    Acquire sources through the normal download stage, then prepare them offline
+    before sampling. Reuse completed canonical datasets and staged downloads.
     """
     if cfg.runtime.world_size != 1 or cfg.runtime.rank != 0:
         raise RuntimeError(
@@ -127,6 +126,10 @@ def _prepare_sources(config_path: Path, cfg: Config) -> None:
         "--world-size",
         "1",
     )
+    from databuilder.stages.download import materialize_downloads
+    from databuilder.state import RunContext
+
+    materialize_downloads(RunContext(cfg=cfg))
 
 
 def _images_per_dataset(cfg: Config) -> int:
